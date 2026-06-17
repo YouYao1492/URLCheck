@@ -1,5 +1,5 @@
 /**
- * Node.js URL Checker for Google Sheets (High-Speed Batched Version)
+ * Node.js URL Checker for Google Sheets (High-Speed Batched Version - Anti-Quota-Limit)
  * 功能：讀取主控表配置，並行/批量檢查目標試算表 URL，並回寫狀態與產生日誌。
  */
 
@@ -12,11 +12,12 @@ const path = require("path");
 const CONFIG_SPREADSHEET_ID = "1TDY7sx4qipdaMupf-MZgrgQRr2FKjZ4KuBXMHjMT9a8"; // 請替換為你的主控試算表 ID
 const CONFIG_SHEET_NAME = "配置";
 const KEYWORD = "your_keyword_here"; // 請替換為你的關鍵字
-const TIMEOUT_MS = 5000;
+const TIMEOUT_MS = 10000;
 
-// ⚡ 效能與速率限制設定 ⚡
+// 效能與速率限制設定
 const MAX_CONCURRENT_REQUESTS = 10; // 同時檢查的網址數量 (可依據需求調整，建議 10-20)
 const BATCH_DELAY_MS = 500;         // 每批次之間的緩衝時間 (毫秒)，降低被防爬蟲封鎖的機率
+const GOOGLE_WRITE_DELAY_MS = 1000;  // 新增：每次對 Google 寫入後的防爆緩衝時間
 
 // 身份驗證設置
 const auth = new google.auth.GoogleAuth({
@@ -230,6 +231,9 @@ async function main() {
           resource: { values: updates },
         });
 
+        // ⚡ 核心優化：每次成功更新試算表後，強制休息，避免觸發 Write Quota 限制
+        await delay(GOOGLE_WRITE_DELAY_MS);
+
       } catch (err) {
         console.error(`❌ 處理工作表時發生錯誤: ${err.message}`);
         stats.failedURLs.push(["試算表讀取錯誤", spreadsheetId, sheetName, "-", err.message]);
@@ -238,16 +242,18 @@ async function main() {
 
     // 步驟 C: 創建並寫入日誌表
     console.log("\n📊 正在生成日誌報告...");
-    const logSheetName = now.format("YYYY-MM-DD-HH-mm"); // 修正原始碼中冒號在工作表名稱不合法的問題
+    const logSheetName = now.format("YYYY-MM-DD-HH:mm");
 
     const metaData = await sheets.spreadsheets.get({ spreadsheetId: CONFIG_SPREADSHEET_ID });
     const existingSheet = metaData.data.sheets.find((s) => s.properties.title === logSheetName);
 
+    // 優化：若存在舊表則刪除，並加上安全延遲
     if (existingSheet) {
       await sheets.spreadsheets.batchUpdate({
         spreadsheetId: CONFIG_SPREADSHEET_ID,
         resource: { requests: [{ deleteSheet: { sheetId: existingSheet.properties.sheetId } }] },
       });
+      await delay(GOOGLE_WRITE_DELAY_MS);
     }
 
     await sheets.spreadsheets.batchUpdate({
@@ -262,6 +268,7 @@ async function main() {
         ],
       },
     });
+    await delay(GOOGLE_WRITE_DELAY_MS); // 確保創表完成
 
     let logData = [
       ["檢查日期", now.format("YYYY-MM-DD")],
