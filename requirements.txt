@@ -1,0 +1,7 @@
+requests>=2.32
+beautifulsoup4>=4.12
+lxml>=5.3
+google-auth
+google-auth-oauthlib
+google-auth-httplib2
+google-api-python-client
