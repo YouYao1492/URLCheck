@@ -79,6 +79,26 @@ def extract_date_range(text: str) -> str:
     return ""
 
 
+def parse_date_tw(date_str: str) -> str:
+    """Parse Taiwan date format to YYYY-MM-DD."""
+    if not date_str:
+        return "未提供"
+
+    # Handle 2026/08/28 format
+    match = re.match(r"(\d{4})[/\-.](\d{1,2})[/\-.](\d{1,2})", date_str)
+    if match:
+        year, month, day = match.groups()
+        return f"{year}-{int(month):02d}-{int(day):02d}"
+
+    # Handle 2026年8月28日 format
+    match = re.match(r"(\d{4})年(\d{1,2})月(\d{1,2})日", date_str)
+    if match:
+        year, month, day = match.groups()
+        return f"{year}-{int(month):02d}-{int(day):02d}"
+
+    return date_str  # Return original if can't parse
+
+
 def clean_text(text: str) -> str:
     """Clean whitespace and normalize text."""
     if not text:
