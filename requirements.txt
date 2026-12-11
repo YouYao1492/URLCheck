@@ -1,7 +1,12 @@
-requests>=2.32
+# --- 共用 ---
+google-auth>=2.29
+google-api-python-client>=2.120
+tzdata>=2024.1
+
+# --- URLChecker ---
+httpx>=0.27,<1
+
+# --- SeminarScraper ---
+requests>=2.31
 beautifulsoup4>=4.12
-lxml>=5.3
-google-auth
-google-auth-oauthlib
-google-auth-httplib2
-google-api-python-client
+lxml>=5.0

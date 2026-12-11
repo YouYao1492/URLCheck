@@ -10,9 +10,9 @@ from typing import List
 # Add parent directory to path for imports
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from scraper.config import SITES
-from scraper.sites import Seminar
-from scraper.utils import google_sheets
+from SeminarScraper.config import SITES
+from SeminarScraper.sites import Seminar
+from SeminarScraper.utils import google_sheets
 
 
 def main():
@@ -31,7 +31,7 @@ def main():
 
         try:
             print(f"\n--- Scraping {site_config['name']} ---")
-            module = __import__(f"scraper.sites.{site_key}", fromlist=["parse"])
+            module = __import__(f"SeminarScraper.sites.{site_key}", fromlist=["parse"])
             seminars = module.parse(site_config["url"])
             all_seminars.extend(seminars)
             print(f"  -> {len(seminars)} seminars found")

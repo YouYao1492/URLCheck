@@ -1,119 +1,65 @@
-# Taiwan Seminar Scraper
+# URLCheck
 
-自動抓取台灣多個醫學生技學會的研討會資訊，並更新到 Google Sheets。
+兩個獨立的小工具，共用同一套 Google Sheets / HTTP 基礎模組：
 
-## 功能
+| 目錄 | 用途 | 狀態 |
+|---|---|---|
+| `URLChecker/` | 檢查 Google Sheets 中的連結是否失效，結果寫回試算表 | Python 重構完成 |
+| `SeminarScraper/` | 定期爬取各學會研討會資訊並寫入 Google Sheets（說明見 `SeminarScraper/README.md`） | 已更名，內容待重構 |
+| `core/` | 共用：`sheets.py`（Google Sheets 存取）、`http_client.py`（httpx 請求、重試） | |
 
-- 抓取以下網站的研討會/活動資訊：
-  - **台灣醫學生技學會：**
-    - **TCHE** (台灣臨床研究倫理學會)
-    - **DCB** (財團法人生物技術開發中心)
-    - **TRPMA** (台灣研發型生技新藥發展協會)
-    - **Taiwan BIO** (台灣生物產業發展協會)
-    - **TMHIMA** (台灣健康資訊管理學會)
-    - **IBMI** (生醫產業創新推動方案) - 目前無法存取
-    - **BMES** (台灣生物機電學會)
-  - **國際醫藥學會：**
-    - **DIA Global** (Drug Information Association) - 高優先
-    - **PhRMA** (Pharmaceutical Research and Manufacturers of America)
-    - **ISPE** (International Society for Pharmaceutical Engineering)
-    - **DIA Webinar** - 中優先
-    - **IFPMA** (International Federation of Pharmaceutical Manufacturers & Associations) - 低優先
-- 使用 GitHub Actions 每日自動執行
-- 將結果寫入 Google Sheets
+## URLChecker
 
-## 專案結構
+### 運作流程
+1. 讀取主控試算表的「配置」與「白名單」工作表
+2. 讀取每個目標工作表的網址欄（所有工作表的網址會一起去重、並行檢查）
+3. 把結果寫回各自的結果欄，並清掉上次殘留、現在已不存在的列
+4. 在主控試算表新增日誌工作表 `YYYY-MM-DD-HH:mm`（時區預設 Asia/Taipei）
 
-```
-.
-├── .github/
-│   └── workflows/
-│       └── scrape.yml          # GitHub Actions 排程設定
-├── scraper/
-│   ├── main.py                 # 主程式入口
-│   ├── config.py               # 網站 URL 與欄位對應設定
-│   ├── sites/
-│   │   ├── __init__.py         # Seminar 資料模型與 parser 列表
-│   │   ├── models.py           # Seminar dataclass
-│   │   ├── tmhima.py           # TMHIMA parser
-│   │   ├── tche.py             # TCHE parser
-│   │   ├── taiwanbio.py        # Taiwan BIO parser
-│   │   ├── dcb.py              # DCB parser
-│   │   ├── trpma.py            # TRPMA parser
-│   │   ├── ibmi.py             # IBMI parser
-│   │   ├── bmes.py             # BMES parser
-│   │   ├── dia_global.py       # DIA Global Events parser
-│   │   ├── phrma.py            # PhRMA parser
-│   │   ├── ispe.py             # ISPE parser
-│   │   ├── dia_webinar.py      # DIA Webinar parser
-│   │   └── ifpma.py            # IFPMA parser
-│   └── utils/
-│       ├── __init__.py
-│       ├── http_client.py      # 統一 HTTP 請求模組（含重試、User-Agent）
-│       ├── parser.py           # 共用 HTML 解析工具
-│       └── google_sheets.py    # Google Sheets 更新模組
-├── requirements.txt            # Python 依賴
-├── .gitignore
-└── README.md
-```
+配置表欄位（從第 2 列開始）：`B` 試算表 ID、`C` 工作表名稱、`D` 網址欄編號、`E` 結果欄編號（編號從 1 起算，與舊版相同）。
 
-## 安裝與設定
+### 判定規則
+| 結果 | 條件 |
+|---|---|
+| 成功 | 2xx / 3xx（轉址會自動跟隨），或符合白名單 |
+| 失效 | HTTP 404 / 410、DNS 或連線失敗、頁面內容含失效關鍵字 |
+| 待確認 | 401/403/429、其他 4xx、5xx、逾時、SSL 憑證問題、轉址過多 |
+| 格式錯誤 | 不是有效的 http(s) 網址 |
 
-### 1. 安裝依賴
+- 逾時、連線錯誤、429/5xx 會自動重試（預設 2 次，指數退避）。
+- 缺少 `https://` 但看起來像網域的字串會自動補上。
+- 白名單為前綴比對；只寫網域時（如 `https://example.com`）會要求邊界，不會誤放行 `https://example.com.evil.net`。
+- 只有設定關鍵字時才會下載頁面內容，且最多讀取 256 KB；PDF 等非文字內容不做關鍵字比對。
 
+### 與舊版（index.js）的差異
+- 新增「待確認」狀態；格式錯誤的列會寫入「格式錯誤」（舊版留空）。若要維持舊版的兩種狀態，可設定
+  `URLCHECK_LABEL_UNCERTAIN=成功`（或 `失效`）與 `URLCHECK_LABEL_INVALID` 對應文字。
+- 失效關鍵字預設停用（舊版的 `your_keyword_here` 是未設定的預設值）。
+- 單一網域同時最多 2 個請求，降低被封鎖機率。
+- 日誌表頭與資料欄位對齊；新增「待確認」「錯誤」區段。
+- 任一工作表讀取／寫回失敗時，程式以非 0 結束，Actions 會顯示失敗。
+- 日誌與狀態會顯示在 GitHub Actions 的執行摘要。
+
+### 環境變數
+| 名稱 | 預設 | 說明 |
+|---|---|---|
+| `GOOGLE_SERVICE_ACCOUNT_JSON` | — | 服務帳號 JSON 字串（Actions 用） |
+| `GOOGLE_CREDENTIALS_FILE` | `credentials.json` | 本機用憑證檔路徑 |
+| `CONFIG_SPREADSHEET_ID` | 舊版寫死的 ID | 主控試算表 |
+| `URLCHECK_KEYWORDS` | 空（停用） | 失效關鍵字，多個以 `\|\|` 分隔 |
+| `URLCHECK_TIMEOUT` | 10 | 單次請求逾時（秒） |
+| `URLCHECK_MAX_RETRIES` | 2 | 暫時性錯誤重試次數 |
+| `URLCHECK_CONCURRENCY` / `URLCHECK_PER_HOST` | 10 / 2 | 全域／單一網域併發數 |
+| `URLCHECK_VERIFY_SSL` | true | 是否驗證 SSL 憑證 |
+| `URLCHECK_TZ` | Asia/Taipei | 日誌工作表名稱使用的時區 |
+| `URLCHECK_LOG_KEEP` | 0 | 只保留最近 N 張日誌工作表，0 = 全部保留 |
+| `URLCHECK_LOG_SUCCESS` | true | 日誌是否列出成功網址 |
+| `URLCHECK_LABEL_OK/DEAD/UNCERTAIN/INVALID` | 成功/失效/待確認/格式錯誤 | 寫回的狀態文字 |
+
+### 本機執行
 ```bash
-pip install -r requirements.txt
+pip install -r requirements-dev.txt
+cp /path/to/service-account.json credentials.json   # 已在 .gitignore
+python -m URLChecker
+pytest                                               # 跑測試
 ```
-
-### 2. 設定 Google Sheets API
-
-1. 前往 [Google Cloud Console](https://console.cloud.google.com/) 建立專案
-2. 啟用 **Google Sheets API** 與 **Google Drive API**
-3. 建立 **服務帳號（Service Account）**，下載 JSON 金鑰
-4. 將你的 Google Spreadsheet 設為「與服務帳號 Email 共享」（編輯權限）
-
-### 3. 設定 GitHub Secrets
-
-在 GitHub 倉庫的 **Settings > Secrets and variables > Actions** 中新增：
-
-| Secret | 說明 |
-|--------|------|
-| `GOOGLE_SERVICE_ACCOUNT_JSON` | 服務帳號 JSON 內容（字串） |
-| `SPREADSHEET_ID` | Google Spreadsheet ID（從網址中取得） |
-| `SHEET_NAME` | 工作表名稱（例如 `Seminars`） |
-
-## 使用方式
-
-### 本地執行
-
-```bash
-# 設定環境變數
-export GOOGLE_SERVICE_ACCOUNT_JSON='{"type": "service_account", ...}'
-export SPREADSHEET_ID='your-spreadsheet-id'
-export SHEET_NAME='Seminars'
-
-# 執行爬蟲
-python scraper/main.py
-```
-
-### GitHub Actions 自動執行
-
-- 每日 **UTC 00:00**（台灣時間 08:00）自動執行
-- 也可在 Actions 頁面手動觸發（`workflow_dispatch`）
-
-## 輸出格式
-
-Google Sheets 資料格式：
-
-| 活動名稱 | 活動日期 | 活動地點 | 報名連結 | 來源網站 |
-|---------|---------|---------|---------|---------|
-| 數位驅動品質管理研討會 | 2026-08-28 | 線上 | https://... | TCHE |
-
-## 注意事項
-
-- 使用 `requests` + `BeautifulSoup`，不依賴瀏覽器（GitHub Actions 環境限制）
-- 每個請求之間有 1 秒延遲，避免被網站封鎖
-- 若網站結構變更導致解析失敗，會輸出錯誤訊息方便除錯
-- IBMI 網站目前無法存取，已停用（可在 `scraper/config.py` 中重新啟用）
-- IFPMA 僅顯示歷史活動，預設停用（可在 `scraper/config.py` 中重新啟用）
-- PhRMA Foundation 無活動內容，未實作

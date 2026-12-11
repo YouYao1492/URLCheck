@@ -31,4 +31,4 @@ jobs:
           SPREADSHEET_ID: ${{ secrets.SPREADSHEET_ID }}
           SHEET_NAME: ${{ secrets.SHEET_NAME }}
         run: |
-          python scraper/main.py
+          python SeminarScraper/main.py
