@@ -5,9 +5,15 @@ import os
 from dataclasses import dataclass
 
 # key 必須對應 SeminarScraper/sites/<key>.py
+#
+# 抓取方式 "fetch"（選填，預設 "auto"）：
+#   "http"    只用一般 HTTP 請求
+#   "auto"    先用 HTTP；被擋、頁面結構不符或解析出 0 筆時，自動改用 Playwright 瀏覽器重抓
+#   "browser" 一律用瀏覽器（確定需要 JavaScript 的網站）
+# 另可選填 "wait_for"（等待此 CSS selector 出現再讀取）、"scroll": True（捲動頁面以載入延遲內容）。
 SITES: dict[str, dict] = {
     # --- 台灣學會 ---
-    "tmhima":    {"name": "TMHIMA",     "organizer": "台灣病歷資訊管理學會",   "url": "https://www.tmhima.org.tw/publicUI/D/D102.aspx", "enabled": True},
+    "tmhima":    {"name": "TMHIMA",     "organizer": "台灣病歷資訊管理學會",   "url": "https://www.tmhima.org.tw/publicUI/D/D102.aspx", "enabled": True, "fetch": "http"},
     "tche":      {"name": "TCHE",       "organizer": "台灣臨床研究倫理學會",   "url": "https://www.tche.org.tw/newUI/D1/D10001.aspx",   "enabled": True},
     "taiwanbio": {"name": "Taiwan BIO", "organizer": "台灣生物產業發展協會",   "url": "https://taiwanbio.org.tw/zhtw/news/list",        "enabled": True},
     "dcb":       {"name": "DCB",        "organizer": "財團法人生物技術開發中心", "url": "https://www.dcb.org.tw/post_categories/2",       "enabled": True},
@@ -66,6 +72,11 @@ class Settings:
     max_page_bytes: int = 5 * 1024 * 1024
     verify_ssl: bool = True
 
+    browser_enabled: bool = True           # False：完全不使用瀏覽器（"auto" 不備援、"browser" 來源會失敗）
+    browser_timeout: float = 30.0
+    browser_concurrency: int = 2
+    challenge_wait: float = 15.0           # 等待 JS 驗證頁自動通過的上限（秒）
+
     timezone: str = "Asia/Taipei"
     fail_on_source_error: bool = True      # 任一來源失敗時，寫完資料後以非 0 結束（Actions 顯示失敗）
     write_delay: float = 1.0
@@ -83,6 +94,9 @@ class Settings:
             timeout=_env_float("SCRAPER_TIMEOUT", 15.0),
             request_delay=_env_float("SCRAPER_REQUEST_DELAY", 1.0),
             verify_ssl=_env_bool("SCRAPER_VERIFY_SSL", True),
+            browser_enabled=_env_bool("SCRAPER_BROWSER", True),
+            browser_timeout=_env_float("SCRAPER_BROWSER_TIMEOUT", 30.0),
+            challenge_wait=_env_float("SCRAPER_CHALLENGE_WAIT", 15.0),
             timezone=_env("SCRAPER_TZ") or "Asia/Taipei",
             fail_on_source_error=_env_bool("SCRAPER_FAIL_ON_ERROR", True),
         )

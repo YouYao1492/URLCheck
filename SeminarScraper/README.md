@@ -6,6 +6,24 @@
 - 台灣：TMHIMA、TCHE、Taiwan BIO、DCB、TRPMA、BMES（IBMI 已停用）
 - 國際：DIA Global、PhRMA、ISPE、DIA Webinar（IFPMA 只有過去活動，已停用）
 
+## 抓取方式：HTTP 優先，必要時自動改用瀏覽器
+每個來源在 `config.py` 可設 `"fetch"`：
+
+| 值 | 行為 |
+|---|---|
+| `"auto"`（預設） | 先用 HTTP；**被擋（403/429/5xx）、拿到防爬蟲驗證頁、頁面結構不符、或解析出 0 筆**時，自動改用 Playwright 瀏覽器重抓 |
+| `"http"` | 只用 HTTP（TMHIMA 用這個，因為它是 ASP.NET postback，HTTP 就夠） |
+| `"browser"` | 一律用瀏覽器（確定需要 JavaScript 才會出現內容的網站） |
+
+另可選填 `"wait_for": "<CSS selector>"`（等這個元素出現才讀取內容）與 `"scroll": True`（捲動頁面以載入延遲內容）。
+
+- 瀏覽器是**用到才啟動**；大部分日子若 HTTP 都成功，完全不會開瀏覽器。
+- 瀏覽器會等 JavaScript 型的驗證頁（如 "Just a moment..."）自動通過；**不會也無法解 CAPTCHA**。
+  GitHub Actions 使用的是資料中心 IP，部分網站會直接封鎖，這種情況瀏覽器也過不了，
+  會被記為該來源失敗並沿用舊資料。
+- Actions 的執行摘要會列出每個來源實際使用的方式（http / browser）與備援原因。
+- 本機需要先 `pip install playwright` 並執行 `playwright install chromium`；`SCRAPER_BROWSER=false` 可完全關閉。
+
 ## 輸出欄位
 `活動名稱 | 主辦單位 | 實際活動日期 | 實際活動地點 | 報名開始 | 報名截止 | 活動描述 | 詳情連結 | 來源網站 | 是否研討會 | 匹配關鍵詞 | 是否逾期`
 
@@ -34,17 +52,20 @@
 | `SCRAPER_KEYWORDS` | 內建清單 | 研討會關鍵字，`\|\|` 分隔 |
 | `SCRAPER_TIMEOUT` / `SCRAPER_REQUEST_DELAY` | 15 / 1 | 逾時、同網域請求間隔（秒） |
 | `SCRAPER_VERIFY_SSL` | true | 是否驗證 SSL 憑證 |
+| `SCRAPER_BROWSER` | true | 是否允許使用瀏覽器（備援與 `"browser"` 來源） |
+| `SCRAPER_BROWSER_TIMEOUT` / `SCRAPER_CHALLENGE_WAIT` | 30 / 15 | 瀏覽器載入逾時、等待驗證頁通過的上限（秒） |
 | `SCRAPER_TZ` | Asia/Taipei | 判斷「是否逾期」的時區 |
 
 ## 新增或維護一個來源
 1. 在 `config.py` 的 `SITES` 加一筆（`key`、`name`、`organizer`、`url`、`enabled`）。
-2. 新增 `sites/<key>.py`，提供純函式 `parse(html, url) -> list[Seminar]` 和
+2. 新增 `sites/<key>.py`（只用 `fetcher.get_html()` / `fetcher.post_form()`，不用管 HTTP 還是瀏覽器），提供純函式 `parse(html, url) -> list[Seminar]` 和
    `async def scrape(fetcher, url)`；頁面結構不符時 `raise SourceError(...)`，不要回傳空清單。
 3. 在 `tests/test_scraper_sites.py` 加一份 HTML 範本測試。網站改版時，先更新範本再改 parser。
 
 ## 本機執行
 ```bash
 pip install -r requirements-dev.txt
+python -m playwright install chromium
 export SPREADSHEET_ID=... SHEET_NAME=研討會
 python -m SeminarScraper        # 需要 credentials.json 或 GOOGLE_SERVICE_ACCOUNT_JSON
 pytest

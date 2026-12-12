@@ -1,0 +1,38 @@
+name: Healthchecks ping
+description: 對 healthchecks.io 送出 start / success / fail 訊號。url 為空時直接略過；ping 失敗也不會影響 workflow 結果。
+
+inputs:
+  url:
+    description: Healthchecks 的 ping URL（請放在 GitHub Secrets，不要寫進程式碼）
+    required: false
+    default: ""
+  signal:
+    description: start | success | fail
+    required: true
+  message:
+    description: 附加在 ping 內容中的文字（例如這次執行的連結）
+    required: false
+    default: ""
+
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        HC_URL: ${{ inputs.url }}
+        SIGNAL: ${{ inputs.signal }}
+        MESSAGE: ${{ inputs.message }}
+      run: |
+        if [ -z "$HC_URL" ]; then
+          echo "未設定 Healthchecks URL，略過 ($SIGNAL)"
+          exit 0
+        fi
+        case "$SIGNAL" in
+          start)   suffix="/start" ;;
+          fail)    suffix="/fail" ;;
+          success) suffix="" ;;
+          *) echo "::error::未知的 signal：$SIGNAL"; exit 1 ;;
+        esac
+        curl -fsS -m 10 --retry 5 -o /dev/null --data-raw "$MESSAGE" "${HC_URL%/}${suffix}" \
+          && echo "Healthchecks ping 已送出 ($SIGNAL)" \
+          || echo "::warning::Healthchecks ping 失敗 ($SIGNAL)，不影響執行結果"

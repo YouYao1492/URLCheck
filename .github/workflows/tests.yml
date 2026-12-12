@@ -16,4 +16,6 @@ jobs:
           cache: pip
           cache-dependency-path: requirements-dev.txt
       - run: pip install -r requirements-dev.txt
+      # 瀏覽器相關測試需要 Chromium（沒有時會自動略過）
+      - run: python -m playwright install --with-deps chromium
       - run: pytest -q

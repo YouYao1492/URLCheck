@@ -6,7 +6,7 @@
 |---|---|---|
 | `URLChecker/` | 檢查 Google Sheets 中的連結是否失效，結果寫回試算表 | Python 重構完成 |
 | `SeminarScraper/` | 定期爬取各學會研討會資訊並寫入 Google Sheets（說明見 `SeminarScraper/README.md`） | Python 重構完成 |
-| `core/` | 共用：`sheets.py`（Google Sheets 存取）、`http_client.py`（httpx 請求、重試） | |
+| `core/` | 共用：`sheets.py`（Google Sheets）、`http_client.py`（httpx、重試）、`browser.py`（Playwright 瀏覽器）、`antibot.py`（驗證頁偵測） | |
 
 ## URLChecker
 
@@ -65,3 +65,30 @@ cp /path/to/service-account.json credentials.json   # 已在 .gitignore
 python -m URLChecker
 pytest                                               # 跑測試
 ```
+
+## 排程與監控（GitHub Actions）
+
+| Workflow | 排程 | 說明 |
+|---|---|---|
+| `scrape.yml` | 每天 00:00 UTC | SeminarScraper |
+| `url-checker.yml` | （確認與舊版結果一致後再啟用）每週六 16:00 UTC | URLChecker |
+| `keepalive.yml` | 每月 1 日 | 保活：避免 GitHub 因 repo 閒置 60 天而停用排程 |
+| `tests.yml` | push / PR | pytest |
+
+### Healthchecks.io（漏跑、失敗通知）
+1. 在 healthchecks.io 為**每個排程各建立一個 check**（兩者排程週期不同，不要共用同一個 URL，否則一邊壞掉會被另一邊的成功 ping 蓋掉）。
+   - Schedule：Simple，**Period 7 days、Grace Time 1 day**（只要求每週至少執行一次；想更快發現問題可把 scrape 的 Period 改成 1 day、Grace 12 hours）。
+   - 在 Integrations 勾選要通知的管道（Email 等）。
+2. 把各 check 的 ping URL 存成 GitHub Secrets（Settings → Secrets and variables → Actions → New repository secret）：
+   - `HC_PING_SCRAPER`：SeminarScraper 的 check
+   - `HC_PING_URLCHECKER`：URLChecker 的 check
+   ping URL 知道的人都能送出假的「成功」訊號，所以**不要寫進程式碼或 repo**。沒設定 secret 時會自動略過，不影響執行。
+3. 每次執行會依序送出 `start`（開始）、`success` 或 `fail`（結束，fail 的內容附上該次 Actions 執行連結）。開始後一直沒收到結束訊號（例如卡住、被取消）也會在寬限時間後通知。
+
+> 注意：SeminarScraper 在任一來源失敗時會以失敗結束，所以也會觸發 `fail` 通知。永久壞掉的來源請在 `config.py` 停用，避免天天通知。
+
+### 保活（keepalive.yml）
+- 每月檢查一次；最近一次 commit 距今 15 天以上才會提交 `.github/keepalive` 標記檔（最壞情況間隔約 46 天，小於 60 天）。
+- 同時會重新啟用已被 GitHub 因閒置而停用的 workflow。
+- 需要能直接 push 到預設分支。若預設分支有「必須透過 PR」的保護規則，push 會失敗，需要為 `github-actions[bot]` 開例外，或改用具權限的 token。
+- 保活 workflow 自己如果已經被停用，不會自動醒來；部署後請先在 Actions 頁面手動執行一次（Run workflow），確認能成功。

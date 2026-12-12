@@ -5,12 +5,23 @@ on:
     - cron: "0 0 * * *"      # 每天 00:00 UTC = 台灣時間 08:00
   workflow_dispatch:
 
+concurrency:
+  group: seminar-scraper
+  cancel-in-progress: false
+
 jobs:
   scrape:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
+    env:
+      HC_URL: ${{ secrets.HC_PING_SCRAPER }}
     steps:
       - uses: actions/checkout@v4
+
+      - uses: ./.github/actions/healthcheck
+        with:
+          url: ${{ env.HC_URL }}
+          signal: start
 
       - uses: actions/setup-python@v5
         with:
@@ -19,6 +30,15 @@ jobs:
           cache-dependency-path: requirements.txt
 
       - run: pip install -r requirements.txt
+
+      - name: Cache Playwright browsers
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-${{ hashFiles('requirements.txt') }}
+
+      # 系統相依套件每次都要裝；瀏覽器本體有快取時會直接略過下載
+      - run: python -m playwright install --with-deps chromium
 
       - name: Run SeminarScraper
         run: python -m SeminarScraper
@@ -31,3 +51,17 @@ jobs:
           SCRAPER_WRITE_COMPUTED: ${{ vars.SCRAPER_WRITE_COMPUTED }}
           SCRAPER_FAIL_ON_ERROR: ${{ vars.SCRAPER_FAIL_ON_ERROR }}
           SCRAPER_KEYWORDS: ${{ vars.SCRAPER_KEYWORDS }}
+          SCRAPER_BROWSER: ${{ vars.SCRAPER_BROWSER }}
+
+      - uses: ./.github/actions/healthcheck
+        if: success()
+        with:
+          url: ${{ env.HC_URL }}
+          signal: success
+
+      - uses: ./.github/actions/healthcheck
+        if: failure()
+        with:
+          url: ${{ env.HC_URL }}
+          signal: fail
+          message: "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"

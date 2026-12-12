@@ -7,12 +7,23 @@ on:
   #   - cron: "0 16 * * 6"   # 每週六 16:00 UTC = 台灣時間每週日 00:00
   workflow_dispatch:
 
+concurrency:
+  group: url-checker
+  cancel-in-progress: false
+
 jobs:
   check:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 60
+    env:
+      HC_URL: ${{ secrets.HC_PING_URLCHECKER }}
     steps:
       - uses: actions/checkout@v4
+
+      - uses: ./.github/actions/healthcheck
+        with:
+          url: ${{ env.HC_URL }}
+          signal: start
 
       - uses: actions/setup-python@v5
         with:
@@ -31,3 +42,16 @@ jobs:
           CONFIG_SPREADSHEET_ID: ${{ vars.CONFIG_SPREADSHEET_ID }}
           URLCHECK_KEYWORDS: ${{ vars.URLCHECK_KEYWORDS }}
           URLCHECK_LOG_KEEP: ${{ vars.URLCHECK_LOG_KEEP }}
+
+      - uses: ./.github/actions/healthcheck
+        if: success()
+        with:
+          url: ${{ env.HC_URL }}
+          signal: success
+
+      - uses: ./.github/actions/healthcheck
+        if: failure()
+        with:
+          url: ${{ env.HC_URL }}
+          signal: fail
+          message: "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"

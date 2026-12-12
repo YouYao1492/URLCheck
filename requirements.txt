@@ -4,6 +4,7 @@ google-auth>=2.29
 google-api-python-client>=2.120
 tzdata>=2024.1
 
-# --- SeminarScraper（HTML 解析）---
+# --- SeminarScraper ---
+playwright>=1.45          # 瀏覽器備援；另需執行 `playwright install --with-deps chromium`
 beautifulsoup4>=4.12
 lxml>=5.0

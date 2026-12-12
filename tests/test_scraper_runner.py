@@ -43,7 +43,7 @@ BMES = spec("bmes", "BMES", "台灣生物機電學會", "bmes.test")            
 
 def settings(**kw):
     base = dict(spreadsheet_id=SID, sheet_name=SHEET, request_delay=0.0,
-                retry_backoff=0.0, write_delay=0.0, max_retries=1)
+                retry_backoff=0.0, write_delay=0.0, max_retries=1, browser_enabled=False)
     base.update(kw)
     return Settings(**base)
 

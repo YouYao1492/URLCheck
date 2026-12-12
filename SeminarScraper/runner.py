@@ -12,6 +12,7 @@ from zoneinfo import ZoneInfo
 
 import httpx
 
+from core.browser import BrowserOptions, BrowserPool
 from core.http_client import build_client
 from core.sheets import SheetsClient
 from core.summary import append_step_summary
@@ -32,6 +33,9 @@ class SiteSpec:
     organizer: str
     url: str
     scrape: Callable[[Fetcher, str], Awaitable[list[Seminar]]]
+    fetch: str = "auto"               # http | auto | browser
+    wait_for: str | None = None       # 瀏覽器模式：等待此 selector 出現
+    scroll: bool = False              # 瀏覽器模式：捲動頁面以載入延遲內容
 
 
 @dataclass
@@ -41,6 +45,7 @@ class SourceResult:
     seminars: list[Seminar] = field(default_factory=list)
     message: str = ""
     retained: int = 0                 # 失敗時從舊資料保留的筆數
+    mode: str = ""                    # 實際成功的抓取方式：http | browser
 
 
 def load_sites(config: dict[str, dict] | None = None) -> list[SiteSpec]:
@@ -50,31 +55,76 @@ def load_sites(config: dict[str, dict] | None = None) -> list[SiteSpec]:
             log.info("略過已停用的來源：%s", cfg["name"])
             continue
         module = importlib.import_module(f"SeminarScraper.sites.{key}")
-        sites.append(SiteSpec(key, cfg["name"], cfg.get("organizer", ""), cfg["url"], module.scrape))
+        sites.append(SiteSpec(
+            key, cfg["name"], cfg.get("organizer", ""), cfg["url"], module.scrape,
+            fetch=cfg.get("fetch", "auto"), wait_for=cfg.get("wait_for"), scroll=cfg.get("scroll", False),
+        ))
     return sites
 
 
+async def _scrape_site(site: SiteSpec, fetcher: Fetcher, browser_available: bool) -> SourceResult:
+    """依來源設定嘗試抓取：auto = 先 HTTP，失敗或解析出 0 筆再改用瀏覽器。"""
+    if site.fetch == "http":
+        modes = ["http"]
+    elif site.fetch == "browser":
+        modes = ["browser"]
+    else:
+        modes = ["http"] + (["browser"] if browser_available else [])
+
+    notes: list[str] = []
+    empty_mode: str | None = None          # 某模式成功但 0 筆（可能是真的沒有活動）
+    for mode in modes:
+        f = fetcher.with_mode(mode, wait_selector=site.wait_for, scroll=site.scroll)
+        try:
+            items = await site.scrape(f, site.url)
+        except SourceError as exc:
+            notes.append(f"{mode}：{exc}")
+            log.warning("[%s] %s 模式失敗：%s", site.name, mode, exc)
+            continue
+        except Exception as exc:  # noqa: BLE001
+            log.exception("[%s] %s 模式發生未預期的錯誤", site.name, mode)
+            notes.append(f"{mode}：未預期的錯誤 {type(exc).__name__}: {exc}")
+            continue
+        if items:
+            if notes:
+                notes.append(f"→ 改用 {mode} 成功")
+            log.info("[%s] 取得 %d 筆（%s）", site.name, len(items), mode)
+            return SourceResult(site, "ok", items, message=" ".join(notes), mode=mode)
+        notes.append(f"{mode}：解析出 0 筆")
+        empty_mode = empty_mode or mode
+
+    if empty_mode:      # 沒有任何模式拿到資料，但至少有一種是「頁面正常、只是沒有活動」
+        log.info("[%s] 0 筆", site.name)
+        return SourceResult(site, "ok", [], message=" ".join(notes) if len(notes) > 1 else "", mode=empty_mode)
+    return SourceResult(site, "failed", message="；".join(notes))
+
+
 async def scrape_all(
-    sites: list[SiteSpec], settings: Settings, transport: httpx.AsyncBaseTransport | None = None
+    sites: list[SiteSpec],
+    settings: Settings,
+    transport: httpx.AsyncBaseTransport | None = None,
+    browser=None,
 ) -> list[SourceResult]:
-    async with build_client(
-        timeout=settings.timeout, verify=settings.verify_ssl, transport=transport
-    ) as client:
-        fetcher = Fetcher(client, settings)
+    """抓取所有來源。browser 可注入（測試用）；未提供時依 settings 建立 Playwright 瀏覽器（用到才啟動）。"""
+    if browser is None and settings.browser_enabled:
+        browser = BrowserPool(BrowserOptions(
+            timeout=settings.browser_timeout, concurrency=settings.browser_concurrency,
+            challenge_wait=settings.challenge_wait, verify_ssl=settings.verify_ssl,
+            timezone=settings.timezone,
+        ))
+    elif not settings.browser_enabled:
+        browser = None
 
-        async def one(site: SiteSpec) -> SourceResult:
-            try:
-                items = await site.scrape(fetcher, site.url)
-                log.info("[%s] 取得 %d 筆", site.name, len(items))
-                return SourceResult(site, "ok", items)
-            except SourceError as exc:
-                log.error("[%s] 失敗：%s", site.name, exc)
-                return SourceResult(site, "failed", message=str(exc))
-            except Exception as exc:  # noqa: BLE001
-                log.exception("[%s] 未預期的錯誤", site.name)
-                return SourceResult(site, "failed", message=f"未預期的錯誤：{type(exc).__name__}: {exc}")
-
-        return list(await asyncio.gather(*(one(s) for s in sites)))
+    try:
+        async with build_client(
+            timeout=settings.timeout, verify=settings.verify_ssl, transport=transport
+        ) as client:
+            fetcher = Fetcher(client, settings, browser=browser)
+            return list(await asyncio.gather(
+                *(_scrape_site(s, fetcher, browser is not None) for s in sites)))
+    finally:
+        if browser is not None:
+            await browser.close()
 
 
 def _sort_key(s: Seminar, today: date) -> tuple[int, int]:
@@ -123,11 +173,11 @@ def assemble(
 
 
 def _write_summary(results: list[SourceResult], total: int) -> None:
-    lines = ["## SeminarScraper 結果", "", "| 來源 | 狀態 | 筆數 | 說明 |", "|---|---|---|---|"]
+    lines = ["## SeminarScraper 結果", "", "| 來源 | 狀態 | 方式 | 筆數 | 說明 |", "|---|---|---|---|---|"]
     for r in results:
         status = "✅ 成功" if r.status == "ok" else "❌ 失敗"
         count = len(r.seminars) if r.status == "ok" else f"沿用舊資料 {r.retained}"
-        lines.append(f"| {r.site.name} | {status} | {count} | {r.message} |")
+        lines.append(f"| {r.site.name} | {status} | {r.mode or '-'} | {count} | {r.message} |")
     lines += ["", f"寫入總筆數：{total}"]
     append_step_summary(lines)
 
@@ -138,6 +188,7 @@ def run(
     *,
     sites: list[SiteSpec] | None = None,
     transport: httpx.AsyncBaseTransport | None = None,
+    browser=None,
     today: date | None = None,
 ) -> int:
     """回傳 exit code：0 正常；1 表示有來源失敗（可關閉）、或無法安全寫入。"""
@@ -153,7 +204,7 @@ def run(
         return 1
     log.info("試算表現有 %d 筆；本次啟用 %d 個來源", len(previous), len(sites))
 
-    results = asyncio.run(scrape_all(sites, settings, transport))
+    results = asyncio.run(scrape_all(sites, settings, transport, browser))
     merged = assemble(results, previous, today)
 
     if not any(r.status == "ok" for r in results):

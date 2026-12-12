@@ -1,0 +1,55 @@
+name: Keepalive
+
+# GitHub 會在「公開 repo 60 天沒有任何 repo 活動」時自動停用排程 workflow。
+# 本 workflow 每月檢查一次：若最近一次 commit 已超過 15 天，就提交一個標記檔以產生活動。
+# （只靠 API 重新啟用 workflow 的做法已無法繞過這個期限，所以這裡使用真正的 commit。）
+# 以最壞情況估算：兩次檢查間隔約 31 天 + 門檻 15 天 = 46 天，仍小於 60 天。
+on:
+  schedule:
+    - cron: "23 3 1 * *"       # 每月 1 日 03:23 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: write              # 提交標記檔
+  actions: write               # 重新啟用被停用的 workflow
+
+concurrency:
+  group: keepalive
+  cancel-in-progress: false
+
+jobs:
+  keepalive:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Re-enable workflows disabled for inactivity
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          gh api "repos/$REPO/actions/workflows" --paginate \
+            --jq '.workflows[] | select(.state == "disabled_inactivity") | .id' |
+          while read -r id; do
+            echo "重新啟用 workflow $id"
+            gh api -X PUT "repos/$REPO/actions/workflows/$id/enable"
+          done
+
+      - name: Commit a marker when the repository is quiet
+        run: |
+          last=$(git log -1 --format=%ct)
+          now=$(date +%s)
+          age_days=$(( (now - last) / 86400 ))
+          echo "最近一次 commit 是 ${age_days} 天前"
+          if [ "$age_days" -lt 15 ]; then
+            echo "近期有活動，不需要保活 commit"
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          mkdir -p .github
+          date -u +"%Y-%m-%dT%H:%M:%SZ" > .github/keepalive
+          git add .github/keepalive
+          git commit -m "chore: keepalive commit to prevent scheduled workflows from being disabled"
+          git push
