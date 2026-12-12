@@ -5,7 +5,7 @@
 | 目錄 | 用途 | 狀態 |
 |---|---|---|
 | `URLChecker/` | 檢查 Google Sheets 中的連結是否失效，結果寫回試算表 | Python 重構完成 |
-| `SeminarScraper/` | 定期爬取各學會研討會資訊並寫入 Google Sheets（說明見 `SeminarScraper/README.md`） | 已更名，內容待重構 |
+| `SeminarScraper/` | 定期爬取各學會研討會資訊並寫入 Google Sheets（說明見 `SeminarScraper/README.md`） | Python 重構完成 |
 | `core/` | 共用：`sheets.py`（Google Sheets 存取）、`http_client.py`（httpx 請求、重試） | |
 
 ## URLChecker
@@ -37,7 +37,9 @@
 - 失效關鍵字預設停用（舊版的 `your_keyword_here` 是未設定的預設值）。
 - 單一網域同時最多 2 個請求，降低被封鎖機率。
 - 日誌表頭與資料欄位對齊；新增「待確認」「錯誤」區段。
-- 任一工作表讀取／寫回失敗時，程式以非 0 結束，Actions 會顯示失敗。
+- 任一工作表讀取／寫回失敗時，程式以非 0 結束，Actions 會顯示失敗；log 最後與 Actions 執行摘要會列出是哪個工作表、什麼錯誤。
+- 結果以「每個試算表一次批次寫入」的方式寫回（舊版每個工作表 2 次呼叫），避免撞到 Google Sheets 每分鐘寫入配額；批次失敗時會自動退回逐一寫入，找出問題工作表。
+- 網址路徑中的空白會編碼為 `%20`（與舊版一致）；同一格有多個網址、非網址文字等會標為「格式錯誤」，原因寫在日誌工作表與 Actions 摘要。
 - 日誌與狀態會顯示在 GitHub Actions 的執行摘要。
 
 ### 環境變數

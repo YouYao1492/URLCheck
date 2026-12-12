@@ -120,3 +120,27 @@ def test_check_urls_with_mock_transport():
 
 def test_check_urls_empty():
     assert asyncio.run(check_urls([], _settings())) == {}
+
+
+# ---- 格式錯誤原因 / 空白處理 ----
+from URLChecker.checker import normalize_url_ex  # noqa: E402
+
+
+def test_spaces_in_http_url_are_encoded_like_the_old_version():
+    assert normalize_url_ex("https://example.com/a b?q=x y") == ("https://example.com/a%20b?q=x%20y", "")
+
+
+@pytest.mark.parametrize("raw,reason_part", [
+    ("https://a.com https://b.com", "多個網址"),
+    ("http://a.com/x\nhttps://b.com/y", "多個網址"),
+    ("see example.com now", "含空白"),
+    ("mailto:a@b.com", "不是網頁連結"),
+    ("N/A", "不像網址"),
+    ("https://", "缺少網域"),
+    ("https://exa mple.com", "網域含空白"),
+    ("ftp://x.com/f", "不支援"),
+    ("", "空白"),
+])
+def test_invalid_reasons(raw, reason_part):
+    url, reason = normalize_url_ex(raw)
+    assert url is None and reason_part in reason

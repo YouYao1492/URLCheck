@@ -103,6 +103,27 @@ class SheetsClient:
         ).execute(num_retries=self._retries)
         self._pause()
 
+    def batch_update_values(
+        self, spreadsheet_id: str, data: list[tuple[str, list[list[Any]]]], *, chunk: int = 100
+    ) -> None:
+        """一次寫入多個範圍（一個 API 呼叫），大幅減少寫入配額用量。"""
+        for i in range(0, len(data), chunk):
+            body = {
+                "valueInputOption": "RAW",
+                "data": [{"range": r, "values": v} for r, v in data[i:i + chunk]],
+            }
+            self._values().batchUpdate(
+                spreadsheetId=spreadsheet_id, body=body
+            ).execute(num_retries=self._retries)
+            self._pause()
+
+    def batch_clear_values(self, spreadsheet_id: str, ranges: list[str], *, chunk: int = 100) -> None:
+        for i in range(0, len(ranges), chunk):
+            self._values().batchClear(
+                spreadsheetId=spreadsheet_id, body={"ranges": ranges[i:i + chunk]}
+            ).execute(num_retries=self._retries)
+            self._pause()
+
     def clear_values(self, spreadsheet_id: str, range_: str) -> None:
         self._values().clear(
             spreadsheetId=spreadsheet_id, range=range_, body={}

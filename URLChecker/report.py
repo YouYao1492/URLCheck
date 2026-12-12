@@ -2,13 +2,13 @@
 from __future__ import annotations
 
 import logging
-import os
 import re
 from collections import Counter
 from dataclasses import dataclass
 from datetime import datetime
 
 from core.sheets import quote_sheet
+from core.summary import append_step_summary
 
 from .config import Settings
 
@@ -109,9 +109,6 @@ def prune_old_logs(sheets, spreadsheet_id: str, keep: int) -> None:
 
 def write_step_summary(records: list[Record], duration: float) -> None:
     """在 GitHub Actions 的執行摘要頁顯示結果（非 Actions 環境不做事）。"""
-    path = os.environ.get("GITHUB_STEP_SUMMARY")
-    if not path:
-        return
     c = _counts(records)
     lines = [
         "## URLChecker 結果",
@@ -126,12 +123,18 @@ def write_step_summary(records: list[Record], duration: float) -> None:
         f"| 花費秒數 | {duration:.1f} |",
         "",
     ]
+    errors = [r for r in records if r.category == "error"]
+    if errors:
+        lines += ["### 🛑 工作表處理錯誤", ""]
+        lines += [f"- `{r.spreadsheet_id}` / {r.sheet_name}：{r.detail}" for r in errors]
+        lines.append("")
+    reasons = Counter(r.detail for r in records if r.category == "invalid")
+    if reasons:
+        lines += ["### ⚠️ 網址格式錯誤原因統計", ""]
+        lines += [f"- {reason or '（無說明）'}：{n} 筆" for reason, n in reasons.most_common()]
+        lines.append("")
     dead = [r for r in records if r.category == "dead"][:20]
     if dead:
         lines += ["### 失效網址（前 20 筆）", ""]
         lines += [f"- {r.sheet_name} 第 {r.row} 列：{r.url}（{r.detail}）" for r in dead]
-    try:
-        with open(path, "a", encoding="utf-8") as fh:
-            fh.write("\n".join(lines) + "\n")
-    except OSError:
-        log.warning("無法寫入 GITHUB_STEP_SUMMARY")
+    append_step_summary(lines)

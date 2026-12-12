@@ -1,76 +1,49 @@
+"""Taiwan BIO（台灣生物產業發展協會）— https://taiwanbio.org.tw/zhtw/news/list
+
+這是「最新消息」列表，列表上的日期多半是發布日；標題內若直接寫了日期，優先採用標題的日期。
 """
-Taiwan BIO (台灣生物產業發展協會) news/seminar scraper.
-URL: https://taiwanbio.org.tw/zhtw/news/list
-"""
-from typing import List, Optional
+from __future__ import annotations
 
-from ..utils.http_client import fetch_html
-from ..utils.parser import clean_text, extract_date, get_absolute_url, get_soup
-from .models import Seminar
-
-URL = "https://taiwanbio.org.tw/zhtw/news/list"
-SOURCE_NAME = "Taiwan BIO"
+from ..dates import event_dates, extract_registration, first_date
+from ..htmlutil import absolute_url, clean_text, describe, get_soup, truncate
+from ..models import Seminar
+from .base import Fetcher
 
 
-def parse(url: str = URL) -> List[Seminar]:
-    """
-    Parse Taiwan BIO news list page for seminar information.
-    Activities are in <li> or <div> elements with dates and titles.
-    """
-    html = fetch_html(url)
-    if not html:
-        print(f"[{SOURCE_NAME}] Failed to fetch page: {url}")
-        return []
-
+def parse(html: str, url: str) -> list[Seminar]:
     soup = get_soup(html)
-    seminars = []
+    items = soup.find_all("li") or soup.find_all(
+        "div", class_=lambda c: c and any(k in c.lower() for k in ("news", "list", "item")))
 
-    # Look for list items or divs that contain news/event entries
-    # Taiwan BIO uses <li> elements with date and title
-    # Filter out navigation menu items
-    items = soup.find_all("li")
-    if not items:
-        # Fallback to divs
-        items = soup.find_all("div", class_=lambda c: c and ("news" in c.lower() or "list" in c.lower() or "item" in c.lower()))
-
+    seminars: list[Seminar] = []
     for item in items:
         text = clean_text(item.get_text())
-        if not text or len(text) < 5:
+        if len(text) < 5:
+            continue
+        listed = (first_date(text), None)
+        if not listed[0]:
+            continue          # 只保留有日期的項目（排除導覽選單）
+
+        a = item.find("a")
+        link = absolute_url(url, a.get("href", "")) if a else ""
+        if "javascript:" in link:
             continue
 
-        # Extract date from text - only keep items with dates
-        date = extract_date(text)
-        if not date:
-            continue
-
-        # Find link
-        link_tag = item.find("a")
-        detail_link = get_absolute_url(url, link_tag.get("href", "")) if link_tag else ""
-
-        # Skip javascript links
-        if "javascript:" in detail_link:
-            continue
-
-        # Extract title - usually the link text or first meaningful part
-        title = ""
-        if link_tag:
-            title = clean_text(link_tag.get_text())
+        title = clean_text(a.get_text()) if a else ""
         if not title:
-            # Try to extract title from text (remove date part)
-            title = text
-            if date:
-                title = text.replace(date, "").strip()
-            if len(title) > 100:
-                title = title[:100] + "..."
+            title = truncate(text.replace(listed[0].isoformat(), "").strip())
+        if not title:
+            continue
 
-        if title:
-            seminars.append(Seminar(
-                title=title,
-                date=date,
-                location="未提供",
-                link=detail_link,
-                source=SOURCE_NAME,
-            ))
-
-    print(f"[{SOURCE_NAME}] Found {len(seminars)} seminars")
+        start, end = event_dates(title, listed)
+        reg_start, reg_end = extract_registration(text)
+        seminars.append(Seminar(
+            title=title, start=start, end=end, link=link,
+            reg_start=reg_start, reg_end=reg_end,
+            description=describe(text, title),
+        ))
     return seminars
+
+
+async def scrape(fetcher: Fetcher, url: str) -> list[Seminar]:
+    return parse(await fetcher.get_html(url), url)

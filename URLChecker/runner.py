@@ -12,7 +12,7 @@ import httpx
 
 from core.sheets import SheetsClient, column_to_letter, quote_sheet
 
-from .checker import DEAD, OK, UNCERTAIN, check_urls, is_whitelisted, normalize_url
+from .checker import DEAD, OK, UNCERTAIN, check_urls, is_whitelisted, normalize_url_ex
 from .config import Settings
 from .report import Record, write_log_sheet, write_step_summary
 
@@ -95,12 +95,12 @@ def read_target(sheets, spec: TargetSpec, whitelist: list[str]) -> Target:
         raw = _cell(row, 0)
         entry = Entry(row_num=offset + 2, raw=raw, kind="blank")
         if raw:
-            normalized = normalize_url(raw)
+            normalized, reason = normalize_url_ex(raw)
             candidate = normalized or raw.lower()
             if is_whitelisted(candidate.lower(), whitelist):
                 entry.kind, entry.url = "whitelist", candidate
             elif normalized is None:
-                entry.kind = "invalid"
+                entry.kind, entry.detail = "invalid", reason
             else:
                 entry.kind, entry.url = "check", normalized
         target.entries.append(entry)
@@ -121,6 +121,49 @@ def write_back(sheets, target: Target) -> None:
         sheets.clear_values(spec.spreadsheet_id, f"{q}!{col}{n + 2}:{col}")
     except Exception as exc:  # noqa: BLE001 - 超出格線範圍時會失敗，無害
         log.debug("清除多餘狀態列時略過：%s", exc)
+
+
+def write_all(sheets, targets: list[Target], records: list[Record]) -> bool:
+    """依試算表分組，一次 API 呼叫寫入該試算表的所有結果欄（大幅減少寫入配額用量）。
+
+    批次失敗時退回逐一寫入，才能找出是哪一個工作表出問題。回傳是否全部成功。
+    """
+    by_sheet: dict[str, list[Target]] = {}
+    for t in targets:
+        if t.entries:
+            by_sheet.setdefault(t.spec.spreadsheet_id, []).append(t)
+
+    ok = True
+    for sid, group in by_sheet.items():
+        data, tails = [], []
+        for t in group:
+            col = column_to_letter(t.spec.out_col)
+            q = quote_sheet(t.spec.sheet_name)
+            n = len(t.entries)
+            data.append((f"{q}!{col}2:{col}{n + 1}", [[e.label] for e in t.entries]))
+            tails.append(f"{q}!{col}{n + 2}:{col}")
+        try:
+            sheets.batch_update_values(sid, data)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("批次寫入試算表 %s 失敗（%s），改為逐一寫入以找出問題工作表", sid, exc)
+            for t in group:
+                try:
+                    write_back(sheets, t)
+                except Exception as exc2:  # noqa: BLE001
+                    ok = False
+                    log.error("寫回 %s / %s 失敗：%s", sid, t.spec.sheet_name, exc2)
+                    records.append(Record("error", sid, t.spec.sheet_name, "-", "-", f"寫回失敗：{exc2}"))
+            continue
+        try:  # 清掉上次留下、但現在已不存在的列
+            sheets.batch_clear_values(sid, tails)
+        except Exception as exc:  # noqa: BLE001 - 範圍超出格線時會失敗，無害；逐一嘗試
+            log.debug("批次清除多餘狀態列失敗（%s），改為逐一嘗試", exc)
+            for rng in tails:
+                try:
+                    sheets.clear_values(sid, rng)
+                except Exception:  # noqa: BLE001
+                    pass
+    return ok
 
 
 def run(
@@ -170,7 +213,7 @@ def run(
             if e.kind == "whitelist":
                 e.category, e.label = "whitelist", labels.ok
             elif e.kind == "invalid":
-                e.category, e.label, e.detail = "invalid", labels.invalid, "不是有效的 http(s) 網址"
+                e.category, e.label = "invalid", labels.invalid
             else:
                 result = results[e.url]
                 e.category, e.label = verdict_map[result.verdict]
@@ -181,13 +224,9 @@ def run(
             )
 
     # 4) 寫回
-    for t in targets:
-        try:
-            write_back(sheets, t)
-        except Exception as exc:  # noqa: BLE001
-            log.error("寫回 %s / %s 失敗：%s", t.spec.spreadsheet_id, t.spec.sheet_name, exc)
-            records.append(Record("error", t.spec.spreadsheet_id, t.spec.sheet_name, "-", "-", f"寫回失敗：{exc}"))
-            exit_code = 1
+    log.info("開始寫回 %d 個工作表的結果", len(targets))
+    if not write_all(sheets, targets, records):
+        exit_code = 1
 
     # 5) 日誌
     duration = time.monotonic() - started
@@ -198,6 +237,11 @@ def run(
         exit_code = 1
     write_step_summary(records, duration)
 
+    errors = [r for r in records if r.category == "error"]
+    if errors:
+        log.error("有 %d 個工作表處理失敗（所以 exit code 為 1）：", len(errors))
+        for r in errors:
+            log.error("  - %s / %s：%s", r.spreadsheet_id, r.sheet_name, r.detail)
     log.info(
         "完成：成功 %d、失效 %d、待確認 %d、格式錯誤 %d（%.1f 秒）",
         sum(r.category in ("ok", "whitelist") for r in records),

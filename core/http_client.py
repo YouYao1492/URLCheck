@@ -93,9 +93,14 @@ def _from_exception(exc: Exception) -> FetchResult:
 
 
 async def _fetch_once(
-    client: httpx.AsyncClient, url: str, read_body: bool, max_body_bytes: int
+    client: httpx.AsyncClient,
+    url: str,
+    read_body: bool,
+    max_body_bytes: int,
+    method: str = "GET",
+    data: dict[str, str] | None = None,
 ) -> FetchResult:
-    async with client.stream("GET", url) as resp:
+    async with client.stream(method, url, data=data) as resp:
         body = ""
         if read_body and _is_text_like(resp.headers.get("content-type", "")):
             chunks: list[bytes] = []
@@ -119,8 +124,10 @@ async def fetch(
     max_retries: int = 2,
     backoff: float = 1.0,
     overall_timeout: float = 30.0,
+    method: str = "GET",
+    data: dict[str, str] | None = None,
 ) -> FetchResult:
-    """GET 一個網址；暫時性錯誤（逾時、連線錯誤、429/5xx）會以指數退避重試。
+    """請求一個網址（預設 GET，也可 POST 表單）；暫時性錯誤（逾時、連線錯誤、429/5xx）會以指數退避重試。
 
     只在 read_body=True 時才下載內容，且最多讀 max_body_bytes，
     避免檢查連結時把大型 PDF / 檔案整個抓下來。
@@ -129,7 +136,8 @@ async def fetch(
     for attempt in range(max_retries + 1):
         try:
             result = await asyncio.wait_for(
-                _fetch_once(client, url, read_body, max_body_bytes), timeout=overall_timeout
+                _fetch_once(client, url, read_body, max_body_bytes, method, data),
+                timeout=overall_timeout
             )
         except asyncio.TimeoutError:
             result = FetchResult(error="整體請求逾時", error_kind="timeout")

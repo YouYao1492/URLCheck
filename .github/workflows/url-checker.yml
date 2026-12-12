@@ -1,8 +1,10 @@
 name: URL Checker
 
+# 先以手動方式（Actions 頁面 → Run workflow）執行，和舊版 weekly-run.yml 的結果比對一致後，
+# 再取消下方 schedule 的註解，並刪除舊的 weekly-run.yml / index.js / package*.json。
 on:
   # schedule:
-  #   - cron: "0 16 * * 6"
+  #   - cron: "0 16 * * 6"   # 每週六 16:00 UTC = 台灣時間每週日 00:00
   workflow_dispatch:
 
 jobs:
@@ -23,4 +25,9 @@ jobs:
       - name: Run URLChecker
         run: python -m URLChecker
         env:
+          # 沿用原本的 secret 名稱 GOOGLE_CREDENTIALS，不需要重新設定
           GOOGLE_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_CREDENTIALS }}
+          # 以下皆為選用（Settings → Secrets and variables → Actions → Variables）
+          CONFIG_SPREADSHEET_ID: ${{ vars.CONFIG_SPREADSHEET_ID }}
+          URLCHECK_KEYWORDS: ${{ vars.URLCHECK_KEYWORDS }}
+          URLCHECK_LOG_KEEP: ${{ vars.URLCHECK_LOG_KEEP }}

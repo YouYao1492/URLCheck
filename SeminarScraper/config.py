@@ -1,82 +1,88 @@
-"""
-Configuration for website URLs and field mappings.
-"""
+"""SeminarScraper 設定：來源網站清單 + 執行參數（環境變數可覆寫）。"""
+from __future__ import annotations
 
-# Website URLs
-SITES = {
-    # Taiwan medical/biotech societies
-    "tmhima": {
-        "name": "TMHIMA",
-        "url": "https://www.tmhima.org.tw/publicUI/D/D102.aspx",
-        "enabled": True,
-    },
-    "tche": {
-        "name": "TCHE",
-        "url": "https://www.tche.org.tw/newUI/D1/D10001.aspx",
-        "enabled": True,
-    },
-    "taiwanbio": {
-        "name": "Taiwan BIO",
-        "url": "https://taiwanbio.org.tw/zhtw/news/list",
-        "enabled": True,
-    },
-    "dcb": {
-        "name": "DCB",
-        "url": "https://www.dcb.org.tw/post_categories/2",
-        "enabled": True,
-    },
-    "trpma": {
-        "name": "TRPMA",
-        "url": "https://trpma.org.tw/cmn/events",
-        "enabled": True,
-    },
-    "ibmi": {
-        "name": "IBMI",
-        "url": "https://ibmi.taiwan-healthcare.org/",
-        "enabled": False,  # Currently inaccessible, disabled
-    },
-    "bmes": {
-        "name": "BMES",
-        "url": "https://www.bmes.org.tw/seminar.php",
-        "enabled": True,
-    },
-    # International pharmaceutical societies
-    "dia_global": {
-        "name": "DIA Global",
-        "url": "https://www.diaglobal.org/en/general/global-events",
-        "enabled": True,
-        "priority": 1,
-    },
-    "phrma": {
-        "name": "PhRMA",
-        "url": "https://phrma.org/events?page=1",
-        "enabled": True,
-        "priority": 2,
-    },
-    "ispe": {
-        "name": "ISPE",
-        "url": "https://ispe.org/",
-        "enabled": True,
-        "priority": 3,
-    },
-    "dia_webinar": {
-        "name": "DIA Webinar",
-        "url": "https://www.diaglobal.org/en/course-listing/webinar/listing",
-        "enabled": True,
-        "priority": 4,
-    },
-    "ifpma": {
-        "name": "IFPMA",
-        "url": "https://www.ifpma.org/past-events/",
-        "enabled": False,  # Only past events, low priority
-        "priority": 5,
-    },
+import os
+from dataclasses import dataclass
+
+# key 必須對應 SeminarScraper/sites/<key>.py
+SITES: dict[str, dict] = {
+    # --- 台灣學會 ---
+    "tmhima":    {"name": "TMHIMA",     "organizer": "台灣病歷資訊管理學會",   "url": "https://www.tmhima.org.tw/publicUI/D/D102.aspx", "enabled": True},
+    "tche":      {"name": "TCHE",       "organizer": "台灣臨床研究倫理學會",   "url": "https://www.tche.org.tw/newUI/D1/D10001.aspx",   "enabled": True},
+    "taiwanbio": {"name": "Taiwan BIO", "organizer": "台灣生物產業發展協會",   "url": "https://taiwanbio.org.tw/zhtw/news/list",        "enabled": True},
+    "dcb":       {"name": "DCB",        "organizer": "財團法人生物技術開發中心", "url": "https://www.dcb.org.tw/post_categories/2",       "enabled": True},
+    "trpma":     {"name": "TRPMA",      "organizer": "台灣研發型生技新藥發展協會", "url": "https://trpma.org.tw/cmn/events",              "enabled": True},
+    "ibmi":      {"name": "IBMI",       "organizer": "生醫產業創新推動方案",   "url": "https://ibmi.taiwan-healthcare.org/",            "enabled": False},  # 目前無法存取
+    "bmes":      {"name": "BMES",       "organizer": "台灣生物機電學會",       "url": "https://www.bmes.org.tw/seminar.php",            "enabled": True},
+    # --- 國際學會 ---
+    "dia_global":  {"name": "DIA Global",  "organizer": "DIA (Drug Information Association)", "url": "https://www.diaglobal.org/en/general/global-events",              "enabled": True},
+    "phrma":       {"name": "PhRMA",       "organizer": "PhRMA",                              "url": "https://phrma.org/events?page=1",                                  "enabled": True},
+    "ispe":        {"name": "ISPE",        "organizer": "ISPE",                               "url": "https://ispe.org/",                                                "enabled": True},
+    "dia_webinar": {"name": "DIA Webinar", "organizer": "DIA (Drug Information Association)", "url": "https://www.diaglobal.org/en/course-listing/webinar/listing",     "enabled": True},
+    "ifpma":       {"name": "IFPMA",       "organizer": "IFPMA",                              "url": "https://www.ifpma.org/past-events/",                               "enabled": False},  # 只有過去活動
 }
 
-# Google Sheets configuration
-SHEET_HEADERS = ["活動名稱", "活動日期", "活動地點", "報名連結", "來源網站"]
+# 「是否研討會」的判斷關鍵字：活動名稱或描述含任一個即為「是」，命中的詞會列在「匹配關鍵詞」欄。
+# 英文詞以單字邊界比對（course 不會命中 discourse）。
+DEFAULT_KEYWORDS: tuple[str, ...] = (
+    "研討會", "論壇", "講座", "工作坊", "說明會", "座談", "研習", "培訓", "課程", "年會", "大會", "會議",
+    "seminar", "webinar", "workshop", "symposium", "conference", "forum", "summit",
+    "congress", "training", "course", "annual meeting",
+)
 
-# Request settings
-REQUEST_TIMEOUT = 15
-REQUEST_DELAY = 1  # seconds between requests
-MAX_RETRIES = 3
+
+def _env(name: str) -> str | None:
+    value = os.environ.get(name)
+    return value.strip() if value and value.strip() else None
+
+
+def _env_int(name: str, default: int) -> int:
+    value = _env(name)
+    return int(value) if value is not None else default
+
+
+def _env_float(name: str, default: float) -> float:
+    value = _env(name)
+    return float(value) if value is not None else default
+
+
+def _env_bool(name: str, default: bool) -> bool:
+    value = _env(name)
+    return default if value is None else value.lower() in {"1", "true", "yes", "y", "on"}
+
+
+@dataclass(frozen=True)
+class Settings:
+    spreadsheet_id: str = ""
+    sheet_name: str = "研討會"
+    header_row: int = 2                    # 表頭所在列；其上方的列（如第 1 列的統計）不會被修改
+    write_computed_columns: bool = True    # False：只寫 A~I 欄，J~L（是否研討會、匹配關鍵詞、是否逾期）交給試算表公式
+    keywords: tuple[str, ...] = DEFAULT_KEYWORDS
+
+    timeout: float = 15.0
+    max_retries: int = 2
+    retry_backoff: float = 1.0
+    request_delay: float = 1.0             # 同一網域連續請求之間的間隔（秒）
+    max_page_bytes: int = 5 * 1024 * 1024
+    verify_ssl: bool = True
+
+    timezone: str = "Asia/Taipei"
+    fail_on_source_error: bool = True      # 任一來源失敗時，寫完資料後以非 0 結束（Actions 顯示失敗）
+    write_delay: float = 1.0
+
+    @classmethod
+    def from_env(cls) -> "Settings":
+        raw = _env("SCRAPER_KEYWORDS")
+        keywords = tuple(k.strip() for k in raw.split("||") if k.strip()) if raw else DEFAULT_KEYWORDS
+        return cls(
+            spreadsheet_id=_env("SPREADSHEET_ID") or "",
+            sheet_name=_env("SHEET_NAME") or "研討會",
+            header_row=_env_int("SCRAPER_HEADER_ROW", 2),
+            write_computed_columns=_env_bool("SCRAPER_WRITE_COMPUTED", True),
+            keywords=keywords,
+            timeout=_env_float("SCRAPER_TIMEOUT", 15.0),
+            request_delay=_env_float("SCRAPER_REQUEST_DELAY", 1.0),
+            verify_ssl=_env_bool("SCRAPER_VERIFY_SSL", True),
+            timezone=_env("SCRAPER_TZ") or "Asia/Taipei",
+            fail_on_source_error=_env_bool("SCRAPER_FAIL_ON_ERROR", True),
+        )
