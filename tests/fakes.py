@@ -27,7 +27,7 @@ class FakeSheets:
         c2 = c2 or c1
         return sheet, col_idx(c1), int(r1 or 1), col_idx(c2), int(r2) if r2 else None
 
-    def get_values(self, sid, range_):
+    def _get(self, sid, range_):
         sheet, c1, r1, c2, r2 = self._parse(range_)
         grid = self.grids[(sid, sheet)]
         rows = []
@@ -40,7 +40,7 @@ class FakeSheets:
             rows.pop()
         return rows
 
-    def update_values(self, sid, range_, values):
+    def _update(self, sid, range_, values):
         sheet, c1, r1, _, _ = self._parse(range_)
         grid = self.grids[(sid, sheet)]
         for i, row in enumerate(values):
@@ -52,7 +52,7 @@ class FakeSheets:
                     line.append("")
                 line[c1 - 1 + j] = v
 
-    def clear_values(self, sid, range_):
+    def _clear(self, sid, range_):
         sheet, c1, r1, c2, r2 = self._parse(range_)
         grid = self.grids[(sid, sheet)]
         for r in range(r1 - 1, r2 or len(grid)):
@@ -60,14 +60,35 @@ class FakeSheets:
                 if r < len(grid) and c < len(grid[r]):
                     grid[r][c] = ""
 
+    # --- 公開介面：同時記錄 API 呼叫次數（一個批次 = 一次呼叫），測試用來驗證配額用量 ---
+    reads = writes = batch_calls = 0
+
+    def get_values(self, sid, range_):
+        self.reads += 1
+        return self._get(sid, range_)
+
+    def batch_get_values(self, sid, ranges):
+        self.reads += 1
+        return [self._get(sid, r) for r in ranges]
+
+    def update_values(self, sid, range_, values):
+        self.writes += 1
+        self._update(sid, range_, values)
+
+    def clear_values(self, sid, range_):
+        self.writes += 1
+        self._clear(sid, range_)
+
     def batch_update_values(self, sid, data):
-        self.batch_calls = getattr(self, "batch_calls", 0) + 1
+        self.writes += 1
+        self.batch_calls += 1
         for range_, values in data:
-            self.update_values(sid, range_, values)
+            self._update(sid, range_, values)
 
     def batch_clear_values(self, sid, ranges):
+        self.writes += 1
         for range_ in ranges:
-            self.clear_values(sid, range_)
+            self._clear(sid, range_)
 
     def list_sheets(self, sid):
         return [{"title": t, "sheetId": i} for t, i in self.meta[sid].items()]

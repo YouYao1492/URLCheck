@@ -35,7 +35,8 @@ def _counts(records: list[Record]) -> Counter:
 
 
 def build_log_rows(
-    records: list[Record], now: datetime, duration: float, *, log_success: bool = True
+    records: list[Record], now: datetime, duration: float, *, log_success: bool = True,
+    write_stats: dict[str, int] | None = None,
 ) -> list[list]:
     c = _counts(records)
     checked = c["ok"] + c["dead"] + c["uncertain"]
@@ -51,8 +52,10 @@ def build_log_rows(
         ["待確認數量", c["uncertain"]],
         ["網址格式錯誤", c["invalid"]],
         ["工作表處理錯誤", c["error"]],
-        [""],
     ]
+    if write_stats:
+        rows += [["更新的工作表", write_stats.get("written", 0)], ["無變動略過", write_stats.get("unchanged", 0)]]
+    rows.append([""])
 
     sections = [
         (("dead",), "❌ 失效", "原因"),
@@ -76,7 +79,8 @@ def build_log_rows(
 
 
 def write_log_sheet(
-    sheets, settings: Settings, records: list[Record], now: datetime, duration: float
+    sheets, settings: Settings, records: list[Record], now: datetime, duration: float,
+    write_stats: dict[str, int] | None = None,
 ) -> str:
     """在主控試算表新增日誌工作表（名稱 YYYY-MM-DD-HH:mm），回傳工作表名稱。"""
     spreadsheet_id = settings.config_spreadsheet_id
@@ -86,7 +90,7 @@ def write_log_sheet(
         if existing["title"] == title:      # 同一分鐘重跑：覆蓋舊的
             sheets.delete_sheet(spreadsheet_id, existing["sheetId"])
 
-    rows = build_log_rows(records, now, duration, log_success=settings.log_success)
+    rows = build_log_rows(records, now, duration, log_success=settings.log_success, write_stats=write_stats)
     sheets.add_sheet(spreadsheet_id, title, rows=len(rows) + 10, cols=8, frozen_rows=1)
     sheets.update_values(spreadsheet_id, f"{quote_sheet(title)}!A1", rows)
     log.info("已建立日誌工作表 %s（%d 列）", title, len(rows))

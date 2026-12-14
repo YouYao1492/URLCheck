@@ -7,3 +7,5 @@ venv/
 credentials.json
 secrets.json
 node_modules/
+output/
+snapshots/

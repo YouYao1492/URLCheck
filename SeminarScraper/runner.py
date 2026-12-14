@@ -4,9 +4,10 @@ from __future__ import annotations
 import asyncio
 import importlib
 import logging
+import re
 from collections import Counter
 from dataclasses import dataclass, field
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from typing import Awaitable, Callable
 from zoneinfo import ZoneInfo
 
@@ -19,6 +20,7 @@ from core.summary import append_step_summary
 
 from .config import SITES, Settings
 from .models import Seminar
+from .output import write_outputs
 from .schema import is_overdue
 from .sheet import read_previous, write_table
 from .sites.base import Fetcher, SourceError
@@ -48,11 +50,14 @@ class SourceResult:
     mode: str = ""                    # 實際成功的抓取方式：http | browser
 
 
-def load_sites(config: dict[str, dict] | None = None) -> list[SiteSpec]:
+def load_sites(config: dict[str, dict] | None = None, include_experimental: bool = False) -> list[SiteSpec]:
     sites = []
     for key, cfg in (config or SITES).items():
         if not cfg.get("enabled", True):
             log.info("略過已停用的來源：%s", cfg["name"])
+            continue
+        if cfg.get("experimental") and not include_experimental:
+            log.info("略過尚未驗證的來源：%s（設定 SCRAPER_EXPERIMENTAL=true 可納入）", cfg["name"])
             continue
         module = importlib.import_module(f"SeminarScraper.sites.{key}")
         sites.append(SiteSpec(
@@ -60,6 +65,12 @@ def load_sites(config: dict[str, dict] | None = None) -> list[SiteSpec]:
             fetch=cfg.get("fetch", "auto"), wait_for=cfg.get("wait_for"), scroll=cfg.get("scroll", False),
         ))
     return sites
+
+
+def _oneline(text: object, limit: int = 300) -> str:
+    """失敗訊息壓成單行並截短：多行訊息（如瀏覽器的 Call log）會弄壞 Markdown 表格與 JSON 閱讀。"""
+    flat = re.sub(r"\s+", " ", str(text)).strip()
+    return flat[:limit] + ("…" if len(flat) > limit else "")
 
 
 async def _scrape_site(site: SiteSpec, fetcher: Fetcher, browser_available: bool) -> SourceResult:
@@ -75,15 +86,16 @@ async def _scrape_site(site: SiteSpec, fetcher: Fetcher, browser_available: bool
     empty_mode: str | None = None          # 某模式成功但 0 筆（可能是真的沒有活動）
     for mode in modes:
         f = fetcher.with_mode(mode, wait_selector=site.wait_for, scroll=site.scroll)
+        f.label = site.key
         try:
             items = await site.scrape(f, site.url)
         except SourceError as exc:
-            notes.append(f"{mode}：{exc}")
+            notes.append(f"{mode}：{_oneline(exc)}")
             log.warning("[%s] %s 模式失敗：%s", site.name, mode, exc)
             continue
         except Exception as exc:  # noqa: BLE001
             log.exception("[%s] %s 模式發生未預期的錯誤", site.name, mode)
-            notes.append(f"{mode}：未預期的錯誤 {type(exc).__name__}: {exc}")
+            notes.append(f"{mode}：未預期的錯誤 {type(exc).__name__}: {_oneline(exc)}")
             continue
         if items:
             if notes:
@@ -104,6 +116,7 @@ async def scrape_all(
     settings: Settings,
     transport: httpx.AsyncBaseTransport | None = None,
     browser=None,
+    today: date | None = None,
 ) -> list[SourceResult]:
     """抓取所有來源。browser 可注入（測試用）；未提供時依 settings 建立 Playwright 瀏覽器（用到才啟動）。"""
     if browser is None and settings.browser_enabled:
@@ -119,7 +132,7 @@ async def scrape_all(
         async with build_client(
             timeout=settings.timeout, verify=settings.verify_ssl, transport=transport
         ) as client:
-            fetcher = Fetcher(client, settings, browser=browser)
+            fetcher = Fetcher(client, settings, browser=browser, today=today)
             return list(await asyncio.gather(
                 *(_scrape_site(s, fetcher, browser is not None) for s in sites)))
     finally:
@@ -136,7 +149,7 @@ def _sort_key(s: Seminar, today: date) -> tuple[int, int]:
 
 
 def assemble(
-    results: list[SourceResult], previous: list[Seminar], today: date
+    results: list[SourceResult], previous: list[Seminar], today: date, keep_past_days: int = 30
 ) -> list[Seminar]:
     """合併各來源的新資料；抓取失敗的來源沿用試算表上尚未逾期的舊資料。"""
     # 「回傳 0 筆」但試算表原本有資料 → 視為抓取失敗（疑似改版或被擋），不要把資料清空
@@ -153,8 +166,11 @@ def assemble(
         if r.status != "ok":
             continue
         for s in r.seminars:
+            last = s.end or s.start
+            if last is not None and last < today - timedelta(days=keep_past_days):
+                continue                          # 結束太久了，不寫入
             s.source = r.site.name
-            s.organizer = s.organizer or r.site.organizer
+            s.organizer = (s.organizer.replace("本會", r.site.organizer) if r.site.organizer else s.organizer) or r.site.organizer
             key = (s.source, s.title.casefold(), s.start, s.link if s.start is None else "")
             if key in seen:
                 continue
@@ -172,13 +188,14 @@ def assemble(
     return merged
 
 
-def _write_summary(results: list[SourceResult], total: int) -> None:
-    lines = ["## SeminarScraper 結果", "", "| 來源 | 狀態 | 方式 | 筆數 | 說明 |", "|---|---|---|---|---|"]
+def _write_summary(results: list[SourceResult], total: int, dry: bool = False) -> None:
+    lines = ["## SeminarScraper 結果" + ("（試跑，未寫入試算表）" if dry else ""), "", "| 來源 | 狀態 | 方式 | 筆數 | 說明 |", "|---|---|---|---|---|"]
     for r in results:
         status = "✅ 成功" if r.status == "ok" else "❌ 失敗"
         count = len(r.seminars) if r.status == "ok" else f"沿用舊資料 {r.retained}"
-        lines.append(f"| {r.site.name} | {status} | {r.mode or '-'} | {count} | {r.message} |")
-    lines += ["", f"寫入總筆數：{total}"]
+        lines.append(f"| {r.site.name} | {status} | {r.mode or '-'} | {count} | {r.message.replace('|', '／')} |")
+    lines += ["", f"{'試跑' if dry else '寫入'}總筆數：{total}",
+              "", "完整結果（seminars.csv、sources.json）與各頁面快照請見本次執行的 Artifacts。"]
     append_step_summary(lines)
 
 
@@ -192,28 +209,36 @@ def run(
     today: date | None = None,
 ) -> int:
     """回傳 exit code：0 正常；1 表示有來源失敗（可關閉）、或無法安全寫入。"""
-    if not settings.spreadsheet_id:
+    dry = settings.dry_run
+    if not dry and not settings.spreadsheet_id:
         raise ValueError("未設定 SPREADSHEET_ID")
     today = today or datetime.now(ZoneInfo(settings.timezone)).date()
-    sites = sites if sites is not None else load_sites()
+    sites = sites if sites is not None else load_sites(include_experimental=settings.experimental)
 
-    try:
-        previous = read_previous(sheets, settings)
-    except Exception as exc:  # noqa: BLE001
-        log.error("無法讀取現有資料（工作表名稱是否正確？）：%s。為避免覆蓋資料而中止。", exc)
-        return 1
-    log.info("試算表現有 %d 筆；本次啟用 %d 個來源", len(previous), len(sites))
+    if dry:
+        previous = []
+        log.info("【試跑模式】只抓取並輸出檔案，不會讀寫 Google Sheets；啟用 %d 個來源", len(sites))
+    else:
+        try:
+            previous = read_previous(sheets, settings)
+        except Exception as exc:  # noqa: BLE001
+            log.error("無法讀取現有資料（工作表名稱是否正確？）：%s。為避免覆蓋資料而中止。", exc)
+            return 1
+        log.info("試算表現有 %d 筆；本次啟用 %d 個來源", len(previous), len(sites))
 
-    results = asyncio.run(scrape_all(sites, settings, transport, browser))
-    merged = assemble(results, previous, today)
+    results = asyncio.run(scrape_all(sites, settings, transport, browser, today))
+    merged = assemble(results, previous, today, settings.keep_past_days)
+    write_outputs(settings.output_dir, merged, results, settings.keywords, today)
 
     if not any(r.status == "ok" for r in results):
         log.error("所有來源都失敗，不更新試算表")
-        _write_summary(results, 0)
+        _write_summary(results, 0, dry)
         return 1
 
     exit_code = 0
-    if merged:
+    if dry:
+        log.info("【試跑模式】共 %d 筆（未寫入試算表）", len(merged))
+    elif merged:
         try:
             write_table(sheets, settings, merged, today)
             log.info("已寫入 %d 筆至「%s」", len(merged), settings.sheet_name)
@@ -223,7 +248,7 @@ def run(
     else:
         log.warning("沒有任何資料，略過寫入")
 
-    _write_summary(results, len(merged))
+    _write_summary(results, len(merged), dry)
     failed = [r for r in results if r.status == "failed"]
     if failed and settings.fail_on_source_error:
         log.error("有 %d 個來源失敗：%s", len(failed), "、".join(r.site.name for r in failed))
@@ -231,13 +256,25 @@ def run(
     return exit_code
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
+    import argparse
+    import dataclasses
+
+    parser = argparse.ArgumentParser(prog="python -m SeminarScraper")
+    parser.add_argument("--dry-run", action="store_true", help="只抓取並輸出檔案，不讀寫 Google Sheets")
+    parser.add_argument("--experimental", action="store_true", help="納入尚未驗證的來源")
+    args = parser.parse_args(argv)
+
     logging.basicConfig(
         level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s"
     )
+    for noisy in ("httpx", "httpcore", "googleapiclient.discovery_cache"):
+        logging.getLogger(noisy).setLevel(logging.WARNING)      # 每個請求一行 INFO 會把 log 洗版
     try:
         settings = Settings.from_env()
-        sheets = SheetsClient(write_delay=settings.write_delay)
+        overrides = {k: True for k, v in (("dry_run", args.dry_run), ("experimental", args.experimental)) if v}
+        settings = dataclasses.replace(settings, **overrides)
+        sheets = None if settings.dry_run else SheetsClient(write_delay=settings.write_delay)
         return run(settings, sheets)
     except Exception:  # noqa: BLE001
         log.exception("SeminarScraper 執行失敗")

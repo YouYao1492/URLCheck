@@ -141,3 +141,81 @@ def test_invalid_rows_in_log_carry_reasons():
     log_rows = fake.grids[(CONFIG_ID, "2026-12-12-09:00")]
     details = {r[4]: r[5] for r in log_rows if len(r) > 5 and r[4] in ("N/A", "a b c")}
     assert "不像網址" in details["N/A"] and "含空白" in details["a b c"]
+
+
+# ---------------- 配額用量：批次讀取、沒變動不寫入 ----------------
+def _many_sheets_fixture(n_per_sheet=3):
+    """2 份試算表、共 6 個目標工作表。"""
+    fake = FakeSheets()
+    fake.put(CONFIG_ID, "配置", [["名稱", "id", "s", "c", "o"]] + [
+        [f"x{i}", sid, f"S{j}", 2, 3] for i, (sid, j) in enumerate(
+            (sid, j) for sid in ("T1", "T2") for j in range(n_per_sheet))])
+    fake.put(CONFIG_ID, "白名單", [["白名單"]])
+    for sid in ("T1", "T2"):
+        for j in range(n_per_sheet):
+            fake.put(sid, f"S{j}", [["標題", "網址", "狀態"], ["a", "https://a.test/ok"], ["b", "https://a.test/gone"]])
+    return fake
+
+
+def _run_many(fake):
+    return run(Settings(config_spreadsheet_id=CONFIG_ID, retry_backoff=0.0, write_delay=0.0), fake,
+               transport=httpx.MockTransport(handler), now=datetime(2026, 12, 12, 8, 0, tzinfo=ZoneInfo("Asia/Taipei")))
+
+
+def test_reads_scale_with_spreadsheets_not_sheets():
+    fake = _many_sheets_fixture()
+    assert _run_many(fake) == 0
+    # 白名單 1 + 配置 1 + 每份試算表 1 次批次讀取（各含 3 個工作表）= 4；舊版逐一讀取會是 8
+    assert fake.reads == 4
+
+
+def test_second_run_writes_nothing_when_statuses_are_unchanged():
+    fake = _many_sheets_fixture()
+    _run_many(fake)
+    assert fake.batch_calls == 2                            # 第一次：每份試算表各 1 次批次寫入
+    fake.batch_calls = 0
+    fake.writes = 0
+    fake.meta[CONFIG_ID].pop("2026-12-12-08:00")            # 同一分鐘重跑會覆蓋日誌，這裡避免干擾
+    del fake.grids[(CONFIG_ID, "2026-12-12-08:00")]
+    assert _run_many(fake) == 0
+    assert fake.batch_calls == 0                            # 狀態都沒變 → 完全不寫資料工作表
+    log = fake.grids[(CONFIG_ID, "2026-12-12-08:00")]
+    stats = {r[0]: r[1] for r in log if len(r) > 1 and r[0]}
+    assert stats["更新的工作表"] == 0 and stats["無變動略過"] == 6
+
+
+def test_only_changed_sheets_are_rewritten():
+    fake = _many_sheets_fixture()
+    _run_many(fake)
+    fake.grids[("T1", "S1")][1][2] = "失效"                  # 有人手動改了一格
+    fake.batch_calls = 0
+    fake.meta[CONFIG_ID].pop("2026-12-12-08:00")
+    del fake.grids[(CONFIG_ID, "2026-12-12-08:00")]
+    _run_many(fake)
+    assert fake.batch_calls == 1                            # 只有 T1 需要寫
+    assert fake.grids[("T1", "S1")][1][2] == "成功"
+
+
+def test_untouched_status_column_when_no_urls_are_read():
+    fake = FakeSheets()
+    fake.put(CONFIG_ID, "配置", [["h"], ["x", TARGET_ID, "Data", 5, 3]])     # 網址欄設成空的第 5 欄
+    fake.put(CONFIG_ID, "白名單", [["白名單"]])
+    fake.put(TARGET_ID, "Data", [["標題", "網址", "狀態"], ["a", "https://a.test/ok", "成功"], ["b", "https://a.test/gone", "失效"]])
+    _run_many_target = run(Settings(config_spreadsheet_id=CONFIG_ID, write_delay=0.0), fake,
+                           transport=httpx.MockTransport(handler),
+                           now=datetime(2026, 12, 12, 9, 0, tzinfo=ZoneInfo("Asia/Taipei")))
+    assert [r[2] for r in fake.grids[(TARGET_ID, "Data")][1:]] == ["成功", "失效"]       # 狀態欄沒被清空
+
+
+def test_batch_read_failure_is_isolated_to_the_bad_sheet():
+    fake = FakeSheets()
+    fake.put(CONFIG_ID, "配置", [["h"], ["x", TARGET_ID, "Good", 2, 3], ["y", TARGET_ID, "Missing", 2, 3]])
+    fake.put(CONFIG_ID, "白名單", [["白名單"]])
+    fake.put(TARGET_ID, "Good", [["標題", "網址", "狀態"], ["a", "https://a.test/ok"]])
+    code = run(Settings(config_spreadsheet_id=CONFIG_ID, write_delay=0.0), fake,
+               transport=httpx.MockTransport(handler),
+               now=datetime(2026, 12, 12, 9, 30, tzinfo=ZoneInfo("Asia/Taipei")))
+    assert code == 1
+    assert fake.grids[(TARGET_ID, "Good")][1][2] == "成功"          # 好的工作表不受影響
+    log = fake.grids[(CONFIG_ID, "2026-12-12-09:30")]
+    assert any("Missing" in str(c) and "讀取失敗" in str(r) for r in log for c in r[:3])

@@ -57,51 +57,108 @@ def load_credentials():
     )
 
 
+def is_quota_error(exc: BaseException) -> bool:
+    """Google Sheets 的配額錯誤：HTTP 429，或 403 且內容為 rateLimit / RATE_LIMIT。"""
+    status = getattr(getattr(exc, "resp", None), "status", None)
+    if status == 429:
+        return True
+    return status == 403 and "rate" in str(exc).lower()
+
+
 class SheetsClient:
-    """Google Sheets v4 的薄封裝：自動重試 429/5xx，寫入後短暫停頓以避開寫入配額。"""
+    """Google Sheets v4 的薄封裝。
 
-    def __init__(self, credentials: Any = None, *, write_delay: float = 1.0, num_retries: int = 5):
-        from googleapiclient.discovery import build
+    Google 預設每分鐘每位使用者 60 次讀取、60 次寫入，所以：
+    - 讀、寫各自限速（預設相隔 1.1 秒、1.0 秒），避免一開始就撞上配額；
+    - 仍遇到 429 時，依「分鐘視窗」退避重試（20、40、60、80 秒），不是幾百毫秒就放棄；
+    - 提供批次讀、批次寫，讓一個 API 呼叫處理多個範圍。
+    """
 
-        self._svc = build(
-            "sheets", "v4",
-            credentials=credentials or load_credentials(),
-            cache_discovery=False,
-        )
-        self._write_delay = write_delay
+    def __init__(
+        self,
+        credentials: Any = None,
+        *,
+        write_delay: float = 1.0,
+        read_delay: float = 1.1,
+        num_retries: int = 3,
+        quota_retries: int = 4,
+        quota_backoff: float = 20.0,
+        service: Any = None,
+        sleep=time.sleep,
+        clock=time.monotonic,
+    ):
+        if service is None:
+            from googleapiclient.discovery import build
+
+            service = build(
+                "sheets", "v4",
+                credentials=credentials or load_credentials(),
+                cache_discovery=False,
+            )
+        self._svc = service
+        self._delay = {"read": read_delay, "write": write_delay}
+        self._last = {"read": float("-inf"), "write": float("-inf")}
         self._retries = num_retries
+        self._quota_retries = quota_retries
+        self._quota_backoff = quota_backoff
+        self._sleep = sleep
+        self._clock = clock
 
     # --- 內部 ---
     def _values(self):
         return self._svc.spreadsheets().values()
 
-    def _pause(self) -> None:
-        if self._write_delay > 0:
-            time.sleep(self._write_delay)
+    def _throttle(self, kind: str) -> None:
+        wait = self._last[kind] + self._delay[kind] - self._clock()
+        if wait > 0:
+            self._sleep(wait)
+        self._last[kind] = self._clock()
+
+    def _execute(self, make_request, kind: str):
+        """限速後執行；遇到配額錯誤就等待後重試，其他錯誤直接拋出。"""
+        for attempt in range(self._quota_retries + 1):
+            self._throttle(kind)
+            try:
+                return make_request().execute(num_retries=self._retries)
+            except Exception as exc:  # noqa: BLE001
+                if not is_quota_error(exc) or attempt == self._quota_retries:
+                    raise
+                delay = self._quota_backoff * (attempt + 1)
+                log.warning("Google Sheets 配額限制（%s），%.0f 秒後重試（第 %d/%d 次）",
+                            kind, delay, attempt + 1, self._quota_retries)
+                self._sleep(delay)
 
     # --- 讀 ---
     def get_values(self, spreadsheet_id: str, range_: str) -> list[list[Any]]:
-        res = self._values().get(
-            spreadsheetId=spreadsheet_id, range=range_
-        ).execute(num_retries=self._retries)
+        res = self._execute(
+            lambda: self._values().get(spreadsheetId=spreadsheet_id, range=range_), "read")
         return res.get("values", [])
+
+    def batch_get_values(
+        self, spreadsheet_id: str, ranges: list[str], *, chunk: int = 100
+    ) -> list[list[list[Any]]]:
+        """一次讀取同一份試算表的多個範圍（一個 API 呼叫）；依 ranges 順序回傳各範圍的值。"""
+        out: list[list[list[Any]]] = []
+        for i in range(0, len(ranges), chunk):
+            part = ranges[i:i + chunk]
+            res = self._execute(
+                lambda part=part: self._values().batchGet(spreadsheetId=spreadsheet_id, ranges=part), "read")
+            out.extend(vr.get("values", []) for vr in res.get("valueRanges", []))
+        return out
 
     def list_sheets(self, spreadsheet_id: str) -> list[dict[str, Any]]:
         """回傳 [{"title": ..., "sheetId": ...}, ...]。"""
-        res = self._svc.spreadsheets().get(
-            spreadsheetId=spreadsheet_id, fields="sheets.properties(sheetId,title)"
-        ).execute(num_retries=self._retries)
+        res = self._execute(
+            lambda: self._svc.spreadsheets().get(
+                spreadsheetId=spreadsheet_id, fields="sheets.properties(sheetId,title)"), "read")
         return [s["properties"] for s in res.get("sheets", [])]
 
     # --- 寫 ---
     def update_values(self, spreadsheet_id: str, range_: str, values: list[list[Any]]) -> None:
-        self._values().update(
-            spreadsheetId=spreadsheet_id,
-            range=range_,
-            valueInputOption="RAW",
-            body={"values": values},
-        ).execute(num_retries=self._retries)
-        self._pause()
+        self._execute(
+            lambda: self._values().update(
+                spreadsheetId=spreadsheet_id, range=range_,
+                valueInputOption="RAW", body={"values": values}), "write")
 
     def batch_update_values(
         self, spreadsheet_id: str, data: list[tuple[str, list[list[Any]]]], *, chunk: int = 100
@@ -112,23 +169,18 @@ class SheetsClient:
                 "valueInputOption": "RAW",
                 "data": [{"range": r, "values": v} for r, v in data[i:i + chunk]],
             }
-            self._values().batchUpdate(
-                spreadsheetId=spreadsheet_id, body=body
-            ).execute(num_retries=self._retries)
-            self._pause()
+            self._execute(
+                lambda body=body: self._values().batchUpdate(spreadsheetId=spreadsheet_id, body=body), "write")
 
     def batch_clear_values(self, spreadsheet_id: str, ranges: list[str], *, chunk: int = 100) -> None:
         for i in range(0, len(ranges), chunk):
-            self._values().batchClear(
-                spreadsheetId=spreadsheet_id, body={"ranges": ranges[i:i + chunk]}
-            ).execute(num_retries=self._retries)
-            self._pause()
+            body = {"ranges": ranges[i:i + chunk]}
+            self._execute(
+                lambda body=body: self._values().batchClear(spreadsheetId=spreadsheet_id, body=body), "write")
 
     def clear_values(self, spreadsheet_id: str, range_: str) -> None:
-        self._values().clear(
-            spreadsheetId=spreadsheet_id, range=range_, body={}
-        ).execute(num_retries=self._retries)
-        self._pause()
+        self._execute(
+            lambda: self._values().clear(spreadsheetId=spreadsheet_id, range=range_, body={}), "write")
 
     def add_sheet(
         self, spreadsheet_id: str, title: str, *,
@@ -138,16 +190,16 @@ class SheetsClient:
         grid: dict[str, int] = {"rowCount": max(rows, 1), "columnCount": max(cols, 1)}
         if frozen_rows:
             grid["frozenRowCount"] = frozen_rows
-        res = self._svc.spreadsheets().batchUpdate(
-            spreadsheetId=spreadsheet_id,
-            body={"requests": [{"addSheet": {"properties": {"title": title, "gridProperties": grid}}}]},
-        ).execute(num_retries=self._retries)
-        self._pause()
+        res = self._execute(
+            lambda: self._svc.spreadsheets().batchUpdate(
+                spreadsheetId=spreadsheet_id,
+                body={"requests": [{"addSheet": {"properties": {"title": title, "gridProperties": grid}}}]}),
+            "write")
         return res["replies"][0]["addSheet"]["properties"]["sheetId"]
 
     def delete_sheet(self, spreadsheet_id: str, sheet_id: int) -> None:
-        self._svc.spreadsheets().batchUpdate(
-            spreadsheetId=spreadsheet_id,
-            body={"requests": [{"deleteSheet": {"sheetId": sheet_id}}]},
-        ).execute(num_retries=self._retries)
-        self._pause()
+        self._execute(
+            lambda: self._svc.spreadsheets().batchUpdate(
+                spreadsheetId=spreadsheet_id,
+                body={"requests": [{"deleteSheet": {"sheetId": sheet_id}}]}),
+            "write")

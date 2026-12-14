@@ -3,8 +3,24 @@
 每天抓取各學會網站的研討會／活動資訊，整理後寫入 Google Sheets。
 
 ## 來源（`config.py` 的 `SITES`）
-- 台灣：TMHIMA、TCHE、Taiwan BIO、DCB、TRPMA、BMES（IBMI 已停用）
-- 國際：DIA Global、PhRMA、ISPE、DIA Webinar（IFPMA 只有過去活動，已停用）
+台灣六個網站依站方**真實頁面**撰寫 parser，並以 `tests/fixtures/` 中的實際頁面驗證：
+
+| 來源 | 列表 | 活動日期／地點的來源 | 報名起訖 |
+|---|---|---|---|
+| TMHIMA | ASP.NET GridView（每筆需 POST 取詳情） | 詳情頁的「活動場次」表 | 列表欄位（詳情頁為準） |
+| TCHE | GridView，欄位依表頭名稱判斷 | 列表欄位 + 詳情頁日期表 | 詳情頁「網路報名截止日期」 |
+| BMES | 列表依日期排序，標題會被截斷 | 列表 + 詳情頁（完整標題、主辦單位） | 內文「報名期限」（民國年） |
+| TRPMA | 表格（欄位依表頭名稱判斷） | 列表 + 詳情頁側欄 | 內文有寫才填 |
+| DCB | 列表日期是**發佈日** | 詳情頁內文「日期｜…」「地點：…」 | 內文有寫才填 |
+| Taiwan BIO | 最新消息（含公告），先依標題過濾出活動 | 詳情頁內文；標題只有月日時用發佈日推算年份 | 內文有寫才填 |
+
+國際網站（DIA Global、PhRMA、ISPE、DIA Webinar）目前**沒有樣本頁**，parser 仍是依常見版面推測的寬鬆版本，尚未驗證；
+IBMI 無法存取、IFPMA 只有過去活動，已停用。
+
+- 日期支援西元（`2026/12/04`、`2026年12月4日`）、**民國年**（`115年12月18日`、`115/12/18`），並會移除零寬空白字元。
+- 列表依日期排序的網站，會翻頁到「這一頁最舊的活動已早於保留範圍」為止（每站最多 3～4 頁）；
+  只抓仍在保留範圍內的活動詳情頁，減少對站方的請求。
+- 詳情頁單筆讀取失敗時，保留列表上的資訊（標題、連結等），不會讓整個來源失敗；全部都失敗才算來源失敗。
 
 ## 抓取方式：HTTP 優先，必要時自動改用瀏覽器
 每個來源在 `config.py` 可設 `"fetch"`：
@@ -52,6 +68,11 @@
 | `SCRAPER_KEYWORDS` | 內建清單 | 研討會關鍵字，`\|\|` 分隔 |
 | `SCRAPER_TIMEOUT` / `SCRAPER_REQUEST_DELAY` | 15 / 1 | 逾時、同網域請求間隔（秒） |
 | `SCRAPER_VERIFY_SSL` | true | 是否驗證 SSL 憑證 |
+| `SCRAPER_KEEP_PAST_DAYS` | 30 | 活動結束超過幾天就不再寫入（避免表格塞滿歷史活動） |
+| `SCRAPER_DRY_RUN` | false | 試跑：只抓取並輸出檔案，不讀寫 Google Sheets（不需要憑證）；也可用 `--dry-run` |
+| `SCRAPER_EXPERIMENTAL` | false | 納入標記為 experimental（尚未驗證）的來源；也可用 `--experimental` |
+| `SCRAPER_OUTPUT_DIR` | output | 輸出 `seminars.csv` 與 `sources.json` 的資料夾（設為空字串可關閉） |
+| `SCRAPER_SNAPSHOT_DIR` | （空） | 非空時保存每個抓到的頁面（含被擋的回應），Actions 預設為 `snapshots` |
 | `SCRAPER_BROWSER` | true | 是否允許使用瀏覽器（備援與 `"browser"` 來源） |
 | `SCRAPER_BROWSER_TIMEOUT` / `SCRAPER_CHALLENGE_WAIT` | 30 / 15 | 瀏覽器載入逾時、等待驗證頁通過的上限（秒） |
 | `SCRAPER_TZ` | Asia/Taipei | 判斷「是否逾期」的時區 |

@@ -42,6 +42,7 @@ class Entry:
 class Target:
     spec: TargetSpec
     entries: list[Entry] = field(default_factory=list)
+    existing: list[str] = field(default_factory=list)      # 結果欄目前的內容（用來判斷是否需要寫入）
 
 
 def _cell(row: list, index: int) -> str:
@@ -87,10 +88,8 @@ def load_specs(sheets, settings: Settings) -> list[TargetSpec]:
     return specs
 
 
-def read_target(sheets, spec: TargetSpec, whitelist: list[str]) -> Target:
-    col = column_to_letter(spec.url_col)
-    rows = sheets.get_values(spec.spreadsheet_id, f"{quote_sheet(spec.sheet_name)}!{col}2:{col}")
-    target = Target(spec)
+def _entries_from_rows(rows: list[list], whitelist: list[str]) -> list[Entry]:
+    entries = []
     for offset, row in enumerate(rows):
         raw = _cell(row, 0)
         entry = Entry(row_num=offset + 2, raw=raw, kind="blank")
@@ -103,67 +102,110 @@ def read_target(sheets, spec: TargetSpec, whitelist: list[str]) -> Target:
                 entry.kind, entry.detail = "invalid", reason
             else:
                 entry.kind, entry.url = "check", normalized
-        target.entries.append(entry)
-    return target
+        entries.append(entry)
+    return entries
 
 
-def write_back(sheets, target: Target) -> None:
-    spec = target.spec
+def _ranges(spec: TargetSpec) -> tuple[str, str]:
+    q = quote_sheet(spec.sheet_name)
+    url_col, out_col = column_to_letter(spec.url_col), column_to_letter(spec.out_col)
+    return f"{q}!{url_col}2:{url_col}", f"{q}!{out_col}2:{out_col}"
+
+
+def _make_target(spec: TargetSpec, url_rows: list[list], out_rows: list[list], whitelist: list[str]) -> Target:
+    return Target(spec, _entries_from_rows(url_rows, whitelist), [_cell(r, 0) for r in out_rows])
+
+
+def read_targets(sheets, specs: list[TargetSpec], whitelist: list[str], records: list[Record]) -> list[Target]:
+    """依試算表分組，一次 API 呼叫讀回該試算表所有工作表的「網址欄」與「目前的結果欄」。
+
+    讀取配額是每分鐘 60 次，151 個工作表若逐一讀取會超限；分組後呼叫次數 = 試算表數量。
+    批次失敗（例如其中一個工作表名稱不存在）時，退回逐一讀取，才能找出是哪一個出問題。
+    """
+    groups: dict[str, list[TargetSpec]] = {}
+    for spec in specs:
+        groups.setdefault(spec.spreadsheet_id, []).append(spec)
+
+    targets: list[Target] = []
+
+    def fail(spec: TargetSpec, exc: Exception) -> None:
+        log.error("讀取 %s / %s 失敗：%s", spec.spreadsheet_id, spec.sheet_name, exc)
+        records.append(Record("error", spec.spreadsheet_id, spec.sheet_name, "-", "-", f"讀取失敗：{exc}"))
+
+    for sid, group in groups.items():
+        try:
+            values = sheets.batch_get_values(sid, [r for spec in group for r in _ranges(spec)])
+            for spec, url_rows, out_rows in zip(group, values[0::2], values[1::2]):
+                targets.append(_make_target(spec, url_rows, out_rows, whitelist))
+            continue
+        except Exception as exc:  # noqa: BLE001
+            if len(group) == 1:
+                fail(group[0], exc)
+                continue
+            log.warning("批次讀取試算表 %s 失敗（%s），改為逐一讀取以找出問題工作表", sid, exc)
+        for spec in group:
+            try:
+                url_rows, out_rows = sheets.batch_get_values(sid, list(_ranges(spec)))
+                targets.append(_make_target(spec, url_rows, out_rows, whitelist))
+            except Exception as exc:  # noqa: BLE001
+                fail(spec, exc)
+    return targets
+
+
+def plan_write(target: Target) -> tuple[str, list[list[str]]] | None:
+    """計算要寫入的內容；結果欄已經是一樣的內容時回傳 None（不寫入，節省配額與時間）。
+
+    若上次留下的狀態比這次的網址列還多，多出來的尾巴會在同一次寫入中以空白覆蓋。
+    網址欄一個都讀不到（n = 0）時不動結果欄，避免欄位設定錯誤時把整欄狀態清空。
+    """
     n = len(target.entries)
     if n == 0:
-        return
+        return None
+    existing = target.existing
+    desired = [e.label for e in target.entries]
+    unchanged = (all((existing[i] if i < len(existing) else "") == desired[i] for i in range(n))
+                 and not any(existing[n:]))
+    if unchanged:
+        return None
+    total = max(n, len(existing))
+    spec = target.spec
     col = column_to_letter(spec.out_col)
-    q = quote_sheet(spec.sheet_name)
-    sheets.update_values(
-        spec.spreadsheet_id, f"{q}!{col}2:{col}{n + 1}", [[e.label] for e in target.entries]
-    )
-    try:  # 清掉上次留下、但現在已不存在的列
-        sheets.clear_values(spec.spreadsheet_id, f"{q}!{col}{n + 2}:{col}")
-    except Exception as exc:  # noqa: BLE001 - 超出格線範圍時會失敗，無害
-        log.debug("清除多餘狀態列時略過：%s", exc)
+    rows = [[desired[i] if i < n else ""] for i in range(total)]
+    return f"{quote_sheet(spec.sheet_name)}!{col}2:{col}{total + 1}", rows
 
 
-def write_all(sheets, targets: list[Target], records: list[Record]) -> bool:
-    """依試算表分組，一次 API 呼叫寫入該試算表的所有結果欄（大幅減少寫入配額用量）。
+def write_all(sheets, targets: list[Target], records: list[Record]) -> tuple[bool, dict[str, int]]:
+    """只寫入有變動的工作表；依試算表分組，一次 API 呼叫寫入該試算表所有變動的結果欄。
 
-    批次失敗時退回逐一寫入，才能找出是哪一個工作表出問題。回傳是否全部成功。
+    批次失敗時退回逐一寫入，才能找出是哪一個工作表出問題。回傳 (是否全部成功, 統計)。
     """
-    by_sheet: dict[str, list[Target]] = {}
+    stats = {"written": 0, "unchanged": 0}
+    plans: dict[str, list[tuple[Target, str, list[list[str]]]]] = {}
     for t in targets:
-        if t.entries:
-            by_sheet.setdefault(t.spec.spreadsheet_id, []).append(t)
+        plan = plan_write(t)
+        if plan is None:
+            stats["unchanged"] += 1
+        else:
+            plans.setdefault(t.spec.spreadsheet_id, []).append((t, *plan))
 
     ok = True
-    for sid, group in by_sheet.items():
-        data, tails = [], []
-        for t in group:
-            col = column_to_letter(t.spec.out_col)
-            q = quote_sheet(t.spec.sheet_name)
-            n = len(t.entries)
-            data.append((f"{q}!{col}2:{col}{n + 1}", [[e.label] for e in t.entries]))
-            tails.append(f"{q}!{col}{n + 2}:{col}")
+    for sid, group in plans.items():
         try:
-            sheets.batch_update_values(sid, data)
-        except Exception as exc:  # noqa: BLE001
-            log.warning("批次寫入試算表 %s 失敗（%s），改為逐一寫入以找出問題工作表", sid, exc)
-            for t in group:
-                try:
-                    write_back(sheets, t)
-                except Exception as exc2:  # noqa: BLE001
-                    ok = False
-                    log.error("寫回 %s / %s 失敗：%s", sid, t.spec.sheet_name, exc2)
-                    records.append(Record("error", sid, t.spec.sheet_name, "-", "-", f"寫回失敗：{exc2}"))
+            sheets.batch_update_values(sid, [(rng, rows) for _, rng, rows in group])
+            stats["written"] += len(group)
             continue
-        try:  # 清掉上次留下、但現在已不存在的列
-            sheets.batch_clear_values(sid, tails)
-        except Exception as exc:  # noqa: BLE001 - 範圍超出格線時會失敗，無害；逐一嘗試
-            log.debug("批次清除多餘狀態列失敗（%s），改為逐一嘗試", exc)
-            for rng in tails:
-                try:
-                    sheets.clear_values(sid, rng)
-                except Exception:  # noqa: BLE001
-                    pass
-    return ok
+        except Exception as exc:  # noqa: BLE001
+            if len(group) > 1:
+                log.warning("批次寫入試算表 %s 失敗（%s），改為逐一寫入以找出問題工作表", sid, exc)
+        for t, rng, rows in group:
+            try:
+                sheets.update_values(sid, rng, rows)
+                stats["written"] += 1
+            except Exception as exc:  # noqa: BLE001
+                ok = False
+                log.error("寫回 %s / %s 失敗：%s", sid, t.spec.sheet_name, exc)
+                records.append(Record("error", sid, t.spec.sheet_name, "-", "-", f"寫回失敗：{exc}"))
+    return ok, stats
 
 
 def run(
@@ -185,14 +227,9 @@ def run(
     log.info("白名單 %d 筆、待處理工作表 %d 個", len(whitelist), len(specs))
 
     # 1) 讀取
-    targets: list[Target] = []
-    for spec in specs:
-        try:
-            targets.append(read_target(sheets, spec, whitelist))
-        except Exception as exc:  # noqa: BLE001
-            log.error("讀取 %s / %s 失敗：%s", spec.spreadsheet_id, spec.sheet_name, exc)
-            records.append(Record("error", spec.spreadsheet_id, spec.sheet_name, "-", "-", f"讀取失敗：{exc}"))
-            exit_code = 1
+    targets = read_targets(sheets, specs, whitelist, records)
+    if any(r.category == "error" for r in records):
+        exit_code = 1
 
     # 2) 檢查（所有工作表的網址一起去重、一起並行）
     urls = [e.url for t in targets for e in t.entries if e.kind == "check"]
@@ -224,14 +261,16 @@ def run(
             )
 
     # 4) 寫回
-    log.info("開始寫回 %d 個工作表的結果", len(targets))
-    if not write_all(sheets, targets, records):
+    log.info("開始寫回結果（共 %d 個工作表，只寫入有變動的）", len(targets))
+    ok, write_stats = write_all(sheets, targets, records)
+    if not ok:
         exit_code = 1
+    log.info("寫回完成：更新 %d 個工作表、無變動略過 %d 個", write_stats["written"], write_stats["unchanged"])
 
     # 5) 日誌
     duration = time.monotonic() - started
     try:
-        write_log_sheet(sheets, settings, records, now, duration)
+        write_log_sheet(sheets, settings, records, now, duration, write_stats)
     except Exception:  # noqa: BLE001
         log.exception("寫入日誌工作表失敗")
         exit_code = 1
@@ -257,9 +296,11 @@ def main() -> int:
     logging.basicConfig(
         level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s"
     )
+    for noisy in ("httpx", "httpcore", "googleapiclient.discovery_cache"):
+        logging.getLogger(noisy).setLevel(logging.WARNING)      # 每個請求一行 INFO 會把 log 洗版
     try:
         settings = Settings.from_env()
-        sheets = SheetsClient(write_delay=settings.write_delay)
+        sheets = SheetsClient(write_delay=settings.write_delay, read_delay=settings.read_delay)
         return run(settings, sheets)
     except Exception:  # noqa: BLE001
         log.exception("URLChecker 執行失敗")

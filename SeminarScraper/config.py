@@ -10,21 +10,22 @@ from dataclasses import dataclass
 #   "http"    只用一般 HTTP 請求
 #   "auto"    先用 HTTP；被擋、頁面結構不符或解析出 0 筆時，自動改用 Playwright 瀏覽器重抓
 #   "browser" 一律用瀏覽器（確定需要 JavaScript 的網站）
+# "experimental": True 表示尚未用真實頁面驗證的來源；預設不抓取，需設 SCRAPER_EXPERIMENTAL=true 才會納入。
 # 另可選填 "wait_for"（等待此 CSS selector 出現再讀取）、"scroll": True（捲動頁面以載入延遲內容）。
 SITES: dict[str, dict] = {
     # --- 台灣學會 ---
-    "tmhima":    {"name": "TMHIMA",     "organizer": "台灣病歷資訊管理學會",   "url": "https://www.tmhima.org.tw/publicUI/D/D102.aspx", "enabled": True, "fetch": "http"},
-    "tche":      {"name": "TCHE",       "organizer": "台灣臨床研究倫理學會",   "url": "https://www.tche.org.tw/newUI/D1/D10001.aspx",   "enabled": True},
-    "taiwanbio": {"name": "Taiwan BIO", "organizer": "台灣生物產業發展協會",   "url": "https://taiwanbio.org.tw/zhtw/news/list",        "enabled": True},
+    "tmhima":    {"name": "TMHIMA",     "organizer": "社團法人台灣病歷資訊管理學會",   "url": "https://www.tmhima.org.tw/publicUI/D/D102.aspx", "enabled": True, "fetch": "http"},
+    "tche":      {"name": "TCHE",       "organizer": "社團法人台灣醫務管理學會",   "url": "https://www.tche.org.tw/newUI/D1/D10001.aspx",   "enabled": True},
+    "taiwanbio": {"name": "Taiwan BIO", "organizer": "社團法人台灣生物產業發展協會",   "url": "https://taiwanbio.org.tw/zhtw/news/list",        "enabled": True},
     "dcb":       {"name": "DCB",        "organizer": "財團法人生物技術開發中心", "url": "https://www.dcb.org.tw/post_categories/2",       "enabled": True},
     "trpma":     {"name": "TRPMA",      "organizer": "台灣研發型生技新藥發展協會", "url": "https://trpma.org.tw/cmn/events",              "enabled": True},
     "ibmi":      {"name": "IBMI",       "organizer": "生醫產業創新推動方案",   "url": "https://ibmi.taiwan-healthcare.org/",            "enabled": False},  # 目前無法存取
-    "bmes":      {"name": "BMES",       "organizer": "台灣生物機電學會",       "url": "https://www.bmes.org.tw/seminar.php",            "enabled": True},
+    "bmes":      {"name": "BMES",       "organizer": "中華民國生物醫學工程學會",       "url": "https://www.bmes.org.tw/seminar.php",            "enabled": True},
     # --- 國際學會 ---
-    "dia_global":  {"name": "DIA Global",  "organizer": "DIA (Drug Information Association)", "url": "https://www.diaglobal.org/en/general/global-events",              "enabled": True},
-    "phrma":       {"name": "PhRMA",       "organizer": "PhRMA",                              "url": "https://phrma.org/events?page=1",                                  "enabled": True},
-    "ispe":        {"name": "ISPE",        "organizer": "ISPE",                               "url": "https://ispe.org/",                                                "enabled": True},
-    "dia_webinar": {"name": "DIA Webinar", "organizer": "DIA (Drug Information Association)", "url": "https://www.diaglobal.org/en/course-listing/webinar/listing",     "enabled": True},
+    "dia_global":  {"name": "DIA Global",  "organizer": "DIA (Drug Information Association)", "url": "https://www.diaglobal.org/en/general/global-events",              "enabled": True, "experimental": True},
+    "phrma":       {"name": "PhRMA",       "organizer": "PhRMA",                              "url": "https://phrma.org/events?page=1",                                  "enabled": True, "experimental": True},
+    "ispe":        {"name": "ISPE",        "organizer": "ISPE",                               "url": "https://ispe.org/",                                                "enabled": True, "experimental": True},
+    "dia_webinar": {"name": "DIA Webinar", "organizer": "DIA (Drug Information Association)", "url": "https://www.diaglobal.org/en/course-listing/webinar/listing",     "enabled": True, "experimental": True},
     "ifpma":       {"name": "IFPMA",       "organizer": "IFPMA",                              "url": "https://www.ifpma.org/past-events/",                               "enabled": False},  # 只有過去活動
 }
 
@@ -32,6 +33,7 @@ SITES: dict[str, dict] = {
 # 英文詞以單字邊界比對（course 不會命中 discourse）。
 DEFAULT_KEYWORDS: tuple[str, ...] = (
     "研討會", "論壇", "講座", "工作坊", "說明會", "座談", "研習", "培訓", "課程", "年會", "大會", "會議",
+    "演講", "講堂", "分享會", "交流會",
     "seminar", "webinar", "workshop", "symposium", "conference", "forum", "summit",
     "congress", "training", "course", "annual meeting",
 )
@@ -78,7 +80,12 @@ class Settings:
     challenge_wait: float = 15.0           # 等待 JS 驗證頁自動通過的上限（秒）
 
     timezone: str = "Asia/Taipei"
+    keep_past_days: int = 30               # 活動結束超過這麼多天就不再寫入（0 = 只留今天以後）
     fail_on_source_error: bool = True      # 任一來源失敗時，寫完資料後以非 0 結束（Actions 顯示失敗）
+    experimental: bool = False             # 是否納入標記為 experimental 的來源
+    dry_run: bool = False                  # 只抓取並輸出檔案，不讀寫 Google Sheets（也不需要憑證）
+    output_dir: str = ""                   # 非空時輸出 seminars.csv 與 sources.json
+    snapshot_dir: str = ""                 # 非空時保存每個抓到的頁面（除錯用）
     write_delay: float = 1.0
 
     @classmethod
@@ -98,5 +105,10 @@ class Settings:
             browser_timeout=_env_float("SCRAPER_BROWSER_TIMEOUT", 30.0),
             challenge_wait=_env_float("SCRAPER_CHALLENGE_WAIT", 15.0),
             timezone=_env("SCRAPER_TZ") or "Asia/Taipei",
+            keep_past_days=_env_int("SCRAPER_KEEP_PAST_DAYS", 30),
             fail_on_source_error=_env_bool("SCRAPER_FAIL_ON_ERROR", True),
+            experimental=_env_bool("SCRAPER_EXPERIMENTAL", False),
+            dry_run=_env_bool("SCRAPER_DRY_RUN", False),
+            output_dir=_env("SCRAPER_OUTPUT_DIR") or "output",
+            snapshot_dir=_env("SCRAPER_SNAPSHOT_DIR") or "",
         )

@@ -1,11 +1,12 @@
 name: URL Checker
 
-# 先以手動方式（Actions 頁面 → Run workflow）執行，和舊版 weekly-run.yml 的結果比對一致後，
-# 再取消下方 schedule 的註解，並刪除舊的 weekly-run.yml / index.js / package*.json。
 on:
-  # schedule:
-  #   - cron: "0 16 * * 6"   # 每週六 16:00 UTC = 台灣時間每週日 00:00
+  schedule:
+    - cron: "0 16 * * 6"   # 每週六 16:00 UTC = 台灣時間每週日 00:00
   workflow_dispatch:
+
+permissions:
+  contents: read
 
 concurrency:
   group: url-checker
@@ -18,14 +19,14 @@ jobs:
     env:
       HC_URL: ${{ secrets.HC_PING_URLCHECKER }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
 
       - uses: ./.github/actions/healthcheck
         with:
           url: ${{ env.HC_URL }}
           signal: start
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.11"
           cache: pip

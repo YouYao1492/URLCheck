@@ -4,6 +4,18 @@ on:
   schedule:
     - cron: "0 0 * * *"      # 每天 00:00 UTC = 台灣時間 08:00
   workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "試跑：只抓取並輸出 CSV 與頁面快照，不寫入 Google Sheets（第一次執行建議先勾選）"
+        type: boolean
+        default: false
+      experimental:
+        description: "納入尚未驗證的來源（DIA Global、PhRMA、ISPE、DIA Webinar）"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
 
 concurrency:
   group: seminar-scraper
@@ -16,14 +28,14 @@ jobs:
     env:
       HC_URL: ${{ secrets.HC_PING_SCRAPER }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
 
       - uses: ./.github/actions/healthcheck
         with:
           url: ${{ env.HC_URL }}
           signal: start
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.11"
           cache: pip
@@ -32,7 +44,7 @@ jobs:
       - run: pip install -r requirements.txt
 
       - name: Cache Playwright browsers
-        uses: actions/cache@v4
+        uses: actions/cache@v5
         with:
           path: ~/.cache/ms-playwright
           key: playwright-${{ runner.os }}-${{ hashFiles('requirements.txt') }}
@@ -46,12 +58,30 @@ jobs:
           GOOGLE_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_JSON }}
           SPREADSHEET_ID: ${{ secrets.SPREADSHEET_ID }}
           SHEET_NAME: ${{ secrets.SHEET_NAME }}
+          # 排程觸發時 inputs 為空字串，程式會視為未設定
+          SCRAPER_DRY_RUN: ${{ inputs.dry_run }}
+          SCRAPER_EXPERIMENTAL: ${{ inputs.experimental }}
+          SCRAPER_OUTPUT_DIR: output
+          SCRAPER_SNAPSHOT_DIR: snapshots
           # 以下皆為選用（Settings → Secrets and variables → Actions → Variables）
           SCRAPER_HEADER_ROW: ${{ vars.SCRAPER_HEADER_ROW }}
           SCRAPER_WRITE_COMPUTED: ${{ vars.SCRAPER_WRITE_COMPUTED }}
           SCRAPER_FAIL_ON_ERROR: ${{ vars.SCRAPER_FAIL_ON_ERROR }}
           SCRAPER_KEYWORDS: ${{ vars.SCRAPER_KEYWORDS }}
           SCRAPER_BROWSER: ${{ vars.SCRAPER_BROWSER }}
+          SCRAPER_KEEP_PAST_DAYS: ${{ vars.SCRAPER_KEEP_PAST_DAYS }}
+
+      # 無論成功或失敗都保存：seminars.csv、sources.json（各來源狀態）與每個抓到的頁面（除錯用）
+      - name: Upload diagnostics
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: scraper-diagnostics-${{ github.run_id }}
+          path: |
+            output
+            snapshots
+          if-no-files-found: ignore
+          retention-days: 14
 
       - uses: ./.github/actions/healthcheck
         if: success()

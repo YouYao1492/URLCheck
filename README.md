@@ -42,6 +42,14 @@
 - 網址路徑中的空白會編碼為 `%20`（與舊版一致）；同一格有多個網址、非網址文字等會標為「格式錯誤」，原因寫在日誌工作表與 Actions 摘要。
 - 日誌與狀態會顯示在 GitHub Actions 的執行摘要。
 
+### Google Sheets 配額（每分鐘 60 次讀取、60 次寫入）
+URLChecker 會處理上百個工作表，所以做了這些處理：
+- **批次讀取**：依試算表分組，一次 API 呼叫讀回該試算表所有目標工作表的網址欄與目前的狀態欄，呼叫次數 = 試算表數量，而不是工作表數量。
+- **沒變動就不寫**：狀態與上次相同的工作表完全不寫入；有變動的才依試算表批次寫入（上次多出來的舊狀態也在同一次寫入中清掉）。日誌工作表會列出「更新的工作表」與「無變動略過」的數量。
+- **限速與退避**：讀取相隔 1.1 秒（約每分鐘 54 次）、寫入相隔 1 秒；仍遇到 429 時依 20、40、60、80 秒退避重試，而不是立刻放棄。
+- 讀不到某個工作表（名稱不存在、無權限）時，批次讀取會自動退回逐一讀取，只有那一個工作表記為錯誤。
+- 試算表數量很多時，光是讀取就需要「試算表數 × 1.1 秒」；可用 `URLCHECK_READ_DELAY` 調整，但不要低於 1.0。
+
 ### 環境變數
 | 名稱 | 預設 | 說明 |
 |---|---|---|
@@ -56,6 +64,7 @@
 | `URLCHECK_TZ` | Asia/Taipei | 日誌工作表名稱使用的時區 |
 | `URLCHECK_LOG_KEEP` | 0 | 只保留最近 N 張日誌工作表，0 = 全部保留 |
 | `URLCHECK_LOG_SUCCESS` | true | 日誌是否列出成功網址 |
+| `URLCHECK_READ_DELAY` | 1.1 | 讀取 Google Sheets 的最小間隔（秒） |
 | `URLCHECK_LABEL_OK/DEAD/UNCERTAIN/INVALID` | 成功/失效/待確認/格式錯誤 | 寫回的狀態文字 |
 
 ### 本機執行
@@ -71,7 +80,7 @@ pytest                                               # 跑測試
 | Workflow | 排程 | 說明 |
 |---|---|---|
 | `scrape.yml` | 每天 00:00 UTC | SeminarScraper |
-| `url-checker.yml` | （確認與舊版結果一致後再啟用）每週六 16:00 UTC | URLChecker |
+| `url-checker.yml` | 每週六 16:00 UTC（台灣週日 00:00） | URLChecker |
 | `keepalive.yml` | 每月 1 日 | 保活：避免 GitHub 因 repo 閒置 60 天而停用排程 |
 | `tests.yml` | push / PR | pytest |
 
@@ -92,3 +101,31 @@ pytest                                               # 跑測試
 - 同時會重新啟用已被 GitHub 因閒置而停用的 workflow。
 - 需要能直接 push 到預設分支。若預設分支有「必須透過 PR」的保護規則，push 會失敗，需要為 `github-actions[bot]` 開例外，或改用具權限的 token。
 - 保活 workflow 自己如果已經被停用，不會自動醒來；部署後請先在 Actions 頁面手動執行一次（Run workflow），確認能成功。
+
+## 首次部署檢查清單
+
+1. **GitHub Secrets**（Settings → Secrets and variables → Actions）
+   - `GOOGLE_SERVICE_ACCOUNT_JSON`：服務帳號金鑰 JSON 全文（SeminarScraper 用）
+   - `GOOGLE_CREDENTIALS`：同上（URLChecker 用，沿用既有名稱）
+   - `SPREADSHEET_ID`、`SHEET_NAME`：研討會試算表的 ID 與分頁名稱
+   - `HC_PING_SCRAPER`、`HC_PING_URLCHECKER`：Healthchecks（選用）
+2. **Google 端**：該 Google Cloud 專案已啟用 Google Sheets API；**把試算表「共用」給服務帳號的 email（編輯者）**，否則會 403。
+3. **先試跑**：Actions → Seminar Scraper → Run workflow → 勾選 `dry_run`。
+   - 看執行頁面的 Summary：每個來源的狀態、使用 http 或 browser、筆數、失敗原因。
+   - 下載 Artifacts `scraper-diagnostics-…`：`seminars.csv`（將寫入的內容，用 Excel 開）、`sources.json`、
+     `snapshots/`（每個抓到的頁面；`index.tsv` 記錄檔名對應的網址與狀態碼，被擋的頁面也會存）。
+   - 某來源失敗或內容不對時，把對應的 snapshot 檔案給我，就能針對性修正。
+4. 試跑沒問題後，**不勾選 `dry_run`** 再跑一次，正式寫入試算表，檢查第 1 列沒被動到、欄位正確。
+5. 想評估國際來源（DIA Global、PhRMA、ISPE、DIA Webinar，尚未驗證）：試跑時再勾選 `experimental`。
+6. 之後每天自動執行；失敗會讓 workflow 變紅，並由 Healthchecks 通知。
+
+### 常見錯誤對照
+| 訊息 | 原因與處理 |
+|---|---|
+| `The caller does not have permission` / 403 | 試算表沒有共用給服務帳號 |
+| `Unable to parse range` | `SHEET_NAME` 與分頁名稱不一致 |
+| `未設定 SPREADSHEET_ID` | 缺少 Secret `SPREADSHEET_ID` |
+| `無法讀取現有資料… 為避免覆蓋資料而中止` | 分頁名稱錯誤或權限不足；程式不會寫入任何東西 |
+| 某來源 `HTTP 403` 或「防爬蟲驗證頁」 | Actions 的資料中心 IP 被擋；看該來源的 snapshot，必要時把 `fetch` 設為 `"browser"` 或停用該來源 |
+| 所有來源都是 `ConnectError` | runner 網路暫時異常，重跑；仍失敗請看 snapshot 與 Summary |
+| `Executable doesn't exist` / 無法啟動瀏覽器 | `playwright install --with-deps chromium` 步驟失敗，看該步驟的記錄 |

@@ -2,8 +2,13 @@
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-TABLE = ("<table><tr><th>活動日期</th><th>活動名稱</th><th>地點</th></tr>"
-         "<tr><td>2026/09/10</td><td>JS 渲染研討會</td><td>台北</td></tr></table>")
+# 與 SeminarScraper.sites.tche 相容的列表表格與詳情頁
+TABLE = ("<table id='cntPlaceHolder_GridView1'><tr><th>活動日期</th><th>活動名稱</th><th>天數</th><th>主辦單位</th>"
+         "<th>活動地點</th><th>活動詳情</th></tr>"
+         "<tr><td>2026/12/20</td><td>JS 渲染研討會</td><td>1</td><td>某學會</td><td>台北</td>"
+         "<td><a href='/detail'>瀏覽</a></td></tr></table>")
+DETAIL = ("<html><head><title>detail</title></head><body><span id='cntPlaceHolder_lbl_actdesc'>JS 渲染研討會</span>"
+          "<span id='cntPlaceHolder_lbl_actplace'>台北</span><span id='cntPlaceHolder_lbl_sponsor'>某學會</span></body></html>")
 
 PAGES = {
     # 一般 HTTP 請求只會拿到空殼；表格要等 JavaScript 執行後才出現
@@ -22,6 +27,7 @@ PAGES = {
     "/lazy": (200, "<html><head><title>lazy</title></head><body style='height:3000px'><div id='x'>初始</div>"
                    "<script>window.addEventListener('scroll',function(){document.getElementById('x').innerText='捲動'+'後內容';});"
                    "</script></body></html>"),
+    "/detail": (200, DETAIL),
     "/static": (200, f"<html><head><title>static</title></head><body>{TABLE}</body></html>"),
 }
 

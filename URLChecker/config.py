@@ -58,6 +58,7 @@ class Settings:
     log_keep: int = 0            # 只保留最近 N 張日誌工作表；0 = 全部保留（不刪除）
     log_success: bool = True     # 日誌是否列出成功的網址
     write_delay: float = 1.0
+    read_delay: float = 1.1       # Google 讀取配額為每分鐘 60 次，相隔 1.1 秒約 54 次
 
     labels: Labels = field(default_factory=Labels)
 
@@ -77,6 +78,7 @@ class Settings:
             timezone=_env("URLCHECK_TZ") or "Asia/Taipei",
             log_keep=_env_int("URLCHECK_LOG_KEEP", 0),
             log_success=_env_bool("URLCHECK_LOG_SUCCESS", True),
+            read_delay=_env_float("URLCHECK_READ_DELAY", 1.1),
             labels=Labels(
                 ok=_env("URLCHECK_LABEL_OK") or default_labels.ok,
                 dead=_env("URLCHECK_LABEL_DEAD") or default_labels.dead,
